@@ -4,3 +4,13 @@ target/
 .multiagents/
 *.log
 .mcp.json
+
+.targets/
+.state/
+bios/USB_READY_FB2e/
+bios/dl/
+bak/*.exe*
+*.exe.pre-*
+target*/
+out*/
+qa/out*/

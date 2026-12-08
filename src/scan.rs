@@ -141,7 +141,28 @@ pub fn map_rows(
             pnp_id: pnp,
         });
     }
-    // Video controllers / signed drivers not present in PnPEntity.
+    // Signed drivers not present in PnPEntity (keeps the inventory when the entity query failed).
+    for d in drivers {
+        let Some(pnp) = clean(&d.device_id) else { continue };
+        let key = pnp.to_uppercase();
+        if seen.contains(&key) || videos.iter().any(|v| clean(&v.pnp_device_id).is_some_and(|x| x.to_uppercase() == key)) {
+            continue;
+        }
+        seen.insert(key);
+        out.push(Device {
+            name: clean(&d.device_name).unwrap_or_else(|| pnp.clone()),
+            hardware_ids: split_ids(&d.hard_ware_id),
+            compat_ids: split_ids(&d.compat_id),
+            class: clean(&d.device_class).unwrap_or_default(),
+            manufacturer: clean(&d.manufacturer).unwrap_or_default(),
+            driver_version: clean(&d.driver_version),
+            driver_date: d.driver_date.as_deref().and_then(parse_wmi_date),
+            inf_name: clean(&d.inf_name),
+            problem_code: 0,
+            pnp_id: pnp,
+        });
+    }
+    // Video controllers not present in PnPEntity.
     for v in videos {
         let Some(pnp) = clean(&v.pnp_device_id) else { continue };
         if seen.contains(&pnp.to_uppercase()) {
@@ -164,25 +185,51 @@ pub fn map_rows(
     out
 }
 
-pub fn scan_devices() -> Result<Vec<Device>, String> {
+/// Hard ceiling for the whole WMI inventory. WMI calls cannot be cancelled: on timeout the
+/// worker thread is detached and the caller gets an error instead of hanging.
+pub const SCAN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// One WMI pass. Each query is optional: a failed query logs a warning and yields no rows,
+/// so partial WMI failure still produces an inventory from the remaining sources.
+fn query_inventory() -> Result<Vec<Device>, String> {
     let com = wmi::COMLibrary::new()
         .or_else(|_| unsafe { Ok::<_, wmi::WMIError>(wmi::COMLibrary::assume_initialized()) })
         .map_err(|e| format!("COM init failed: {e}"))?;
     let con = WMIConnection::new(com).map_err(|e| format!("WMI connect failed: {e}"))?;
-    let entities: Vec<PnpEntityRow> = con
-        .raw_query("SELECT * FROM Win32_PnPEntity")
-        .map_err(|e| format!("Win32_PnPEntity query failed: {e}"))?;
-    let drivers: Vec<SignedDriverRow> = con
-        .raw_query("SELECT * FROM Win32_PnPSignedDriver")
-        .unwrap_or_default();
-    let videos: Vec<VideoRow> = con
-        .raw_query("SELECT * FROM Win32_VideoController")
-        .unwrap_or_default();
+    let entities: Vec<PnpEntityRow> = optional_query(&con, "Win32_PnPEntity");
+    let drivers: Vec<SignedDriverRow> = optional_query(&con, "Win32_PnPSignedDriver");
+    let videos: Vec<VideoRow> = optional_query(&con, "Win32_VideoController");
     let devs = map_rows(&entities, &drivers, &videos);
     if devs.is_empty() {
-        return Err("WMI returned no devices".into());
+        return Err("WMI returned no devices (all inventory queries failed or empty)".into());
     }
     Ok(devs)
+}
+
+fn optional_query<T: serde::de::DeserializeOwned>(con: &WMIConnection, class: &str) -> Vec<T> {
+    match con.raw_query(format!("SELECT * FROM {class}")) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("warning: {class} query failed: {e}");
+            Vec::new()
+        }
+    }
+}
+
+pub fn scan_devices() -> Result<Vec<Device>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(query_inventory());
+    });
+    match rx.recv_timeout(SCAN_TIMEOUT) {
+        Ok(r) => r,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(format!("device scan timed out after {}s", SCAN_TIMEOUT.as_secs()))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("device scan worker failed unexpectedly".into())
+        }
+    }
 }
 
 /// Devices with a Config Manager error that a driver could fix (problem_code != 0).
@@ -253,5 +300,35 @@ mod tests {
             extra.push(Device { problem_code: code, ..Default::default() });
         }
         assert_eq!(problem_devices(&extra).len(), 1);
+    }
+
+    #[test]
+    fn drivers_only_keeps_inventory_when_entities_failed() {
+        let drvs = vec![
+            SignedDriverRow {
+                device_id: Some("ACPI\\GBT0001\\1".into()),
+                device_name: Some("GIGABYTE Control Center Interface".into()),
+                driver_version: Some("1.0.0.1".into()),
+                manufacturer: Some("GIGABYTE".into()),
+                ..Default::default()
+            },
+            SignedDriverRow { device_id: None, ..Default::default() },
+        ];
+        let d = map_rows(&[], &drvs, &[]);
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].name, "GIGABYTE Control Center Interface");
+        assert_eq!(d[0].manufacturer, "GIGABYTE");
+        assert_eq!(d[0].pnp_id, "ACPI\\GBT0001\\1");
+        assert_eq!(d[0].problem_code, 0);
+    }
+
+    #[test]
+    fn empty_inputs_yield_no_devices() {
+        assert!(map_rows(&[], &[], &[]).is_empty());
+    }
+
+    #[test]
+    fn timeout_constant_is_bounded() {
+        assert!(SCAN_TIMEOUT.as_secs() >= 10 && SCAN_TIMEOUT.as_secs() <= 120);
     }
 }

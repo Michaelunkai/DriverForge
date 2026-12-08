@@ -100,7 +100,10 @@ pub struct ComObj {
     raw: *mut c_void,
 }
 
-// WUA objects are only used from the thread that created them; Send lets a whole scan move into a worker.
+// INVARIANT: a ComObj must be used only on the thread that created it (COM apartment rule), and
+// `Send` exists only so a finished value can be handed back to the spawning thread. Current callers
+// (wupdater::sweep_one) create and use every object inside one worker thread and send back plain
+// Strings. Never send a live ComObj to another thread that calls into it.
 unsafe impl Send for ComObj {}
 
 fn excep_info_default() -> ExcepInfo {
@@ -121,6 +124,8 @@ fn bstr_to_string(p: *const u16) -> String {
     }
 }
 
+/// Free all BSTRs in EXCEPINFO. Returns the description, prefixed with the error code when the
+/// object set one (scode, or wCode when scode is 0).
 fn free_excep(e: &mut ExcepInfo) -> String {
     let desc = bstr_to_string(e.bstr_desc);
     unsafe {
@@ -133,7 +138,49 @@ fn free_excep(e: &mut ExcepInfo) -> String {
     e.bstr_source = null_mut();
     e.bstr_desc = null_mut();
     e.bstr_help = null_mut();
-    desc
+    let code = if e.scode != 0 { e.scode } else { e.w_code as i32 };
+    match (code != 0, desc.is_empty()) {
+        (true, true) => format!("object error code {}", hr_text(code)),
+        (true, false) => format!("object error code {}: {}", hr_text(code), desc),
+        (false, _) => desc,
+    }
+}
+
+/// Format an HRESULT with its well-known symbolic name when one is known.
+fn hr_text(hr: i32) -> String {
+    let name = match hr as u32 {
+        0x8000_4001 => "E_NOTIMPL",
+        0x8000_4002 => "E_NOINTERFACE",
+        0x8000_4003 => "E_POINTER",
+        0x8000_4005 => "E_FAIL",
+        0x8000_FFFF => "E_UNEXPECTED",
+        0x8001_0001 => "RPC_E_CALL_REJECTED",
+        0x8001_0105 => "RPC_E_SERVERFAULT",
+        0x8001_0108 => "RPC_E_DISCONNECTED",
+        0x8002_0001 => "DISP_E_UNKNOWNINTERFACE",
+        0x8002_0003 => "DISP_E_MEMBERNOTFOUND",
+        0x8002_0004 => "DISP_E_PARAMNOTFOUND",
+        0x8002_0005 => "DISP_E_TYPEMISMATCH",
+        0x8002_0006 => "DISP_E_UNKNOWNNAME",
+        0x8002_0007 => "DISP_E_NONAMEDARGS",
+        0x8002_0008 => "DISP_E_BADVARTYPE",
+        0x8002_0009 => "DISP_E_EXCEPTION",
+        0x8002_000A => "DISP_E_OVERFLOW",
+        0x8002_000B => "DISP_E_BADINDEX",
+        0x8002_000E => "DISP_E_BADPARAMCOUNT",
+        0x8002_000F => "DISP_E_PARAMNOTOPTIONAL",
+        0x8004_0154 => "REGDB_E_CLASSNOTREG",
+        0x8007_000E => "E_OUTOFMEMORY",
+        0x8007_0005 => "E_ACCESSDENIED",
+        0x8007_0057 => "E_INVALIDARG",
+        0x8008_0005 => "CO_E_SERVER_EXEC_FAILURE",
+        _ => "",
+    };
+    if name.is_empty() {
+        format!("hr={:#010x}", hr as u32)
+    } else {
+        format!("hr={:#010x} {}", hr as u32, name)
+    }
 }
 
 impl ComObj {
@@ -157,7 +204,7 @@ impl ComObj {
             f(self.raw, &iid_null, names.as_ptr(), 1, LOCALE_USER, &mut disp_id)
         };
         if hr < 0 {
-            return Err(format!("GetIDsOfNames('{}') failed hr={:#x}", name, hr as u32));
+            return Err(format!("GetIDsOfNames('{}') failed {}", name, hr_text(hr)));
         }
         Ok(disp_id)
     }
@@ -185,7 +232,19 @@ impl ComObj {
 
     fn invoke(&self, name: &str, flags_list: &[u16], args: &[Val], put: bool) -> Result<Val, String> {
         let dispid = self.get_ids(name)?;
-        let mut vars: Vec<Variant> = args.iter().rev().map(Val::to_variant).collect();
+        // Build args in reverse (DISPPARAMS order). On failure, release what was already built.
+        let mut vars: Vec<Variant> = Vec::with_capacity(args.len());
+        for a in args.iter().rev() {
+            match a.to_variant() {
+                Ok(v) => vars.push(v),
+                Err(e) => {
+                    for v in vars.iter_mut() {
+                        variant_clear(v);
+                    }
+                    return Err(format!("Invoke '{}' argument marshalling failed: {}", name, e));
+                }
+            }
+        }
         let mut last = String::new();
         let mut outcome = Err(String::new());
         for &flags in flags_list {
@@ -196,9 +255,9 @@ impl ComObj {
             }
             variant_clear(&mut result);
             last = if desc.is_empty() {
-                format!("hr={:#x}", hr as u32)
+                hr_text(hr)
             } else {
-                format!("hr={:#x}: {}", hr as u32, desc)
+                format!("{}: {}", hr_text(hr), desc)
             };
         }
         for v in vars.iter_mut() {
@@ -300,24 +359,32 @@ impl Val {
     }
 
     /// Build a VARIANT the caller must `variant_clear`. Strings allocate a BSTR; objects are AddRef'd.
-    fn to_variant(&self) -> Variant {
+    /// Errors only when BSTR allocation fails (nothing is left allocated in that case).
+    fn to_variant(&self) -> Result<Variant, String> {
         let mut v = Variant::new();
         match self {
             Val::Empty => {}
-            Val::Int(i) => {
-                v.vt = VT_I4;
-                v.payload[0..4].copy_from_slice(&(*i as i32).to_ne_bytes());
-            }
+            Val::Int(i) => match i32::try_from(*i) {
+                Ok(small) => {
+                    v.vt = VT_I4;
+                    v.payload[0..4].copy_from_slice(&small.to_ne_bytes());
+                }
+                Err(_) => {
+                    v.vt = VT_I8;
+                    v.payload[0..8].copy_from_slice(&i.to_ne_bytes());
+                }
+            },
             Val::Float(f) => {
                 v.vt = VT_R8;
                 v.payload[0..8].copy_from_slice(&f.to_ne_bytes());
             }
             Val::Str(s) => {
                 let b = sys_alloc_string(s);
-                if !b.is_null() {
-                    v.vt = VT_BSTR;
-                    v.set_word(b as usize);
+                if b.is_null() {
+                    return Err(format!("SysAllocStringLen({} chars) returned null (out of memory)", s.encode_utf16().count()));
                 }
+                v.vt = VT_BSTR;
+                v.set_word(b as usize);
             }
             Val::Bool(b) => {
                 v.vt = VT_BOOL;
@@ -330,7 +397,7 @@ impl Val {
                 v.set_word(o.raw as usize);
             }
         }
-        v
+        Ok(v)
     }
 
     /// Consume a result VARIANT (it is left VT_EMPTY / cleared).
@@ -400,9 +467,20 @@ fn sys_alloc_string(s: &str) -> *mut u16 {
 
 /// Init COM on the calling thread (STA). Safe to call repeatedly; a different existing mode
 /// (RPC_E_CHANGED_MODE) is tolerated because late-bound calls still work.
+// Retained: STA initialiser; the live WUA path uses MTA (com_initialize_mta) instead.
+#[allow(dead_code)]
 pub fn com_initialize() {
     unsafe {
         CoInitializeEx(null_mut(), 2 /* COINIT_APARTMENTTHREADED */);
+    }
+}
+
+/// Init COM on the calling thread as MTA. Windows Update Agent calls (Search) run on their own worker
+/// thread; in an STA without a message pump WUA's internal callbacks stall, so the search ran past 120 s in
+/// the exe while the same criteria took 35 s in PowerShell (which pumps). MTA needs no message pump.
+pub fn com_initialize_mta() {
+    unsafe {
+        CoInitializeEx(null_mut(), 0 /* COINIT_MULTITHREADED */);
     }
 }
 
@@ -417,7 +495,7 @@ pub fn create_from_progid(prog: &str) -> Result<ComObj, String> {
     let mut clsid = Guid::default();
     let hr = unsafe { CLSIDFromProgID(wide.as_ptr(), &mut clsid) };
     if hr < 0 {
-        return Err(format!("CLSIDFromProgID('{}') hr={:#x}", prog, hr as u32));
+        return Err(format!("CLSIDFromProgID('{}') failed {}", prog, hr_text(hr)));
     }
     // IID_IDispatch = {00020400-0000-0000-C000-000000000046}
     let iid = Guid { d1: 0x00020400, d2: 0, d3: 0, d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
@@ -425,9 +503,9 @@ pub fn create_from_progid(prog: &str) -> Result<ComObj, String> {
     // CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER | CLSCTX_LOCAL_SERVER | CLSCTX_REMOTE_SERVER
     let hr = unsafe { CoCreateInstance(&clsid, null_mut(), 23, &iid, &mut raw) };
     if hr < 0 {
-        return Err(format!("CoCreateInstance({}) hr={:#x}", prog, hr as u32));
+        return Err(format!("CoCreateInstance('{}') failed {}", prog, hr_text(hr)));
     }
-    ComObj::from_raw(raw).ok_or_else(|| format!("CoCreateInstance({}) returned null", prog))
+    ComObj::from_raw(raw).ok_or_else(|| format!("CoCreateInstance('{}') succeeded but returned a null interface", prog))
 }
 
 #[cfg(test)]
@@ -449,17 +527,33 @@ mod tests {
 
     #[test]
     fn scalar_roundtrip() {
-        let mut v = Val::Int(-7).to_variant();
+        let mut v = Val::Int(-7).to_variant().unwrap();
+        assert_eq!(v.vt, VT_I4);
         assert!(matches!(Val::from_variant(&mut v), Val::Int(-7)));
-        let mut v = Val::Bool(true).to_variant();
+        let mut v = Val::Bool(true).to_variant().unwrap();
         assert!(matches!(Val::from_variant(&mut v), Val::Bool(true)));
-        let mut v = Val::Float(2.5).to_variant();
+        let mut v = Val::Float(2.5).to_variant().unwrap();
         assert!(matches!(Val::from_variant(&mut v), Val::Float(f) if f == 2.5));
     }
 
     #[test]
+    fn large_int_is_not_truncated() {
+        let big = 5_000_000_000i64;
+        let mut v = Val::Int(big).to_variant().unwrap();
+        assert_eq!(v.vt, VT_I8);
+        assert!(matches!(Val::from_variant(&mut v), Val::Int(x) if x == big));
+    }
+
+    #[test]
+    fn hresult_text_names_known_codes() {
+        assert_eq!(hr_text(0x8002_0006u32 as i32), "hr=0x80020006 DISP_E_UNKNOWNNAME");
+        assert_eq!(hr_text(0x8004_0154u32 as i32), "hr=0x80040154 REGDB_E_CLASSNOTREG");
+        assert_eq!(hr_text(0x8123_4567u32 as i32), "hr=0x81234567");
+    }
+
+    #[test]
     fn string_roundtrip_and_clear() {
-        let mut v = Val::Str("héllo wörld".into()).to_variant();
+        let mut v = Val::Str("héllo wörld".into()).to_variant().unwrap();
         assert_eq!(v.vt, VT_BSTR);
         match Val::from_variant(&mut v) {
             Val::Str(s) => assert_eq!(s, "héllo wörld"),
@@ -473,5 +567,36 @@ mod tests {
         com_initialize();
         let coll = create_from_progid("Microsoft.Update.UpdateColl").expect("create");
         assert_eq!(coll.get("Count").unwrap().as_i64(), Some(0));
+    }
+
+    #[test]
+    fn wu_thread_com_is_mta_and_creates_update_session() {
+        // Windows Update searches must run in an MTA (an STA without a message pump stalled WUA past 120 s).
+        std::thread::spawn(|| {
+            com_initialize_mta();
+            // Asking the same thread for STA now fails with RPC_E_CHANGED_MODE: proof it is MTA.
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 2) };
+            assert_eq!(hr as u32, 0x8001_0106, "thread is not MTA (hr {:#x})", hr as u32);
+            let s = create_from_progid("Microsoft.Update.Session").expect("WUA session in MTA");
+            assert!(s.call("CreateUpdateSearcher", &[]).unwrap().into_obj().is_some());
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn unknown_member_reports_named_hresult() {
+        com_initialize();
+        let coll = create_from_progid("Microsoft.Update.UpdateColl").expect("create");
+        let err = coll.get("NoSuchMemberXyz").unwrap_err();
+        assert!(err.contains("DISP_E_UNKNOWNNAME"), "{}", err);
+        assert!(err.contains("NoSuchMemberXyz"), "{}", err);
+    }
+
+    #[test]
+    fn bad_progid_reports_message() {
+        let err = create_from_progid("No.Such.ProgId.Xyz").unwrap_err();
+        assert!(err.contains("CLSIDFromProgID"), "{}", err);
+        assert!(err.contains("hr=0x"), "{}", err);
     }
 }

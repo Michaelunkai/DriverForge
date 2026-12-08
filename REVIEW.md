@@ -1,34 +1,48 @@
-# REVIEW.md (Rev) — correctness review. Status: OPEN / FIXED / WONTFIX
+# REVIEW.md (RevCore) — correctness review vs GOAL (TEAM-S4.md)
 
-Build at review time (own target dir .targets/rev): FAILS — see R1. Tests not yet runnable.
+Status: OPEN / FIXED / WONTFIX. Re-reviewed at tree state with `cargo check` (own target `.targets/rev`).
+Build now: FAILS only in `src/main.rs:424-429` (see B1). No installer.rs errors.
 
 ## BLOCKING
 | # | Owner | Where | Expected vs actual | Status |
 |---|-------|-------|--------------------|--------|
-| R1 | Build (Cargo.toml) / Inst | installer.rs:277 | `windows::Win32::System::Restore` unresolved -> add feature `Win32_System_Restore` (also Win32_Security_WinTrust, Win32_Security_Cryptography if missing). Also installer.rs:316 `st.nStatus` is WIN32_ERROR, no Display: use `st.nStatus.0`. Tree does not compile. | OPEN |
-| R2 | Inst + Wu + Core | installer.rs:184, main.rs:131 | WindowsUpdate candidates reach `installer::install`, which returns `Skipped("handled by Windows Update sweep")`; nothing in main calls `wupdater::install_updates`. WU drivers are never installed. Expected: main (or install) collects WU candidates' update ids (url field) and calls `wupdater::install_updates` once, mapping reboot_required -> InstalledRebootNeeded. | OPEN |
-| R3 | Wu | wupdater.rs:203-205 | `check` ignores `_devices`; every WU entry has `installed: None`, so main treats all as newer. Expected: match entry.hardware_id to a scanned device (hardware_ids / compat_ids) and set `installed` from device.driver_version; skip when `version::is_newer(latest, installed)` is false (avoids reinstalling the same driver). WU Search can offer already-equal drivers. | OPEN |
-| R4 | Cat + Inst | catalog.rs:189, installer.rs:120 | Catalog URL ends in `.cab` but kind ZipThenSetup extracts with the `zip` crate; a CAB is not a zip, so `extract_zip` returns "bad zip" and every catalog install fails. Expected: a CAB extractor (e.g. `cab` crate via Build, or Win32 SetupAPI/`expand.exe`) then pnputil. Also catalog passes pnputil args in silent_args that installer ignores for the INF path (fine) but would pass `/add-driver *.inf` to a setup.exe if one exists in the CAB. | OPEN |
-| R5 | Net | http.rs:111-113 | `join_url` for protocol-relative redirect `//host/x`: `&base[..scheme_end-2]` yields `https:` and then `trim_start_matches('/')` -> `https:host/x` (missing `//`). Expected `https://host/x`. | OPEN |
+| B1 | CoreMain + NvApp + GccLaunch | main.rs:424-429 | Compile break. Re-checked: `cargo check` now clean; launch block at main.rs:421-432 uses `launch_verified(false)` mapping + `launch_gcc()`. | FIXED (re-verified) |
+| B2 | CoreMain | main.rs:423 | Launch still gated on `failures == 0 && !reboot`. GOAL 4: skip only on --dry-run/--scan-only/--no-launch. NVIDIA App + GCC must open even after partial run (GOAL 0b). Expected: `if !dry && !args.no_launch`. | PARTIAL: CoreMain now `!dry && !no_launch && !reboot` (failures no longer block). Reboot still skips launch. TEAM-S4 GOAL 4 text says skip only dry/scan/no-launch; orchestrator's "report restart instead" rule would override. Needs orchestrator ruling. |
+| B3 | Wu | wupdater.rs:355-366 | Re-checked: `check` uses `devices`, `candidate_for_devices` sets installed from scan and drops `!is_newer`; test `matches_devices_and_skips_current` at wupdater.rs:420. Wu's claim is correct; my earlier citation was from an older copy. | FIXED (re-verified) |
 
-## SUGGESTIONS
+| B4 | Wu | wupdater.rs:12,152-182,240 | Was: `--scan-only --dry-run` past 600 s. Now bounded: SEARCH_TIMEOUT 120 s shared deadline across sweep cells, per-provider WUA check 120 s, timed-out cells become Err rows. Wu timed run exit 1, 242 s, no hang. Scan is still ~4 min on this PC (WUA Search doesn't return). Non-blocking speed note. | FIXED (bounded) |
+
+## SUGGESTION
 | # | Owner | Where | Note |
 |---|-------|-------|------|
-| S1 | NvDrv | nvidia.rs:28-30 | `&s[i+1..i+3]` can panic (non char boundary) when `%` is followed by an ASCII hex digit then a multibyte char; use byte slice parse. |
-| S2 | NvDrv | nvidia.rs:135-155 | Duplicates `version::nvidia_from_windows` and `newer`; own copy turns "32.0.16." into 600.00 (version.rs returns None). Use `crate::version`. |
-| S3 | NvDrv | nvidia.rs:211 | `-clean` wipes user NVIDIA settings on every update; consider omitting (default `-s -noreboot -noeula`). |
-| S4 | NvDrv/AmdGpu | nvidia.rs:174, amd_gpu.rs:81 | Two GPUs with same vendor/name -> duplicate candidate and installer runs twice. Dedupe by url. |
-| S5 | NvDrv | nvidia.rs:158 | Requires class "Display"; a GPU with missing driver (class Unknown/empty, code 28) is skipped, so a missing NVIDIA driver is never reported. Accept empty class with VEN_10DE. |
-| S6 | AmdGpu | amd_gpu.rs:12 | Hardcoded 9800X3D product page; falls back to generic page that may contain no exe links. OK on this PC. |
-| S7 | Scan | scan.rs:190 | problem_devices includes code 22 (user-disabled) and 24; these are not missing drivers. Core report counts them as problems. |
-| S8 | Inst | installer.rs:24-27 | `signer_allowed` uses substring contains: "Microsoft" matches any publisher with that word. Use exact CN match ("NVIDIA Corporation", "Advanced Micro Devices, Inc.", "Microsoft Corporation"). |
-| S9 | Inst | installer.rs:178 | Installer file lives in %TEMP% (user-writable) between signature check and execute (TOCTOU). Use ProgramData with admin-only ACL, or hold an open handle. |
-| S10 | Inst | installer.rs:86 | `read_dir(&d).ok()?` aborts whole find_setup on one unreadable subdir; use `continue`. extract_zip has no size/entry cap (zip bomb). |
-| S11 | Net | http.rs:214 | 416 on resume treated as complete without validating the .part belongs to this file; with sha256=None (NVIDIA/AMD) a stale .part gives a corrupt installer. Verify Content-Range `*/total` equals part size, else restart from 0. |
-| S12 | Core | main.rs:60 | Admin check also blocks `--dry-run`; only real installs need admin. |
-| S13 | Cat | catalog.rs:156-165 | One HTTP request per device + 1.5s sleep, unbounded (100+ devices = minutes). Cap, or skip devices already satisfied by WU. |
-| S14 | AmdChip | amd_chipset.rs | Charter lists NPU/other AMD; not present. |
-| S15 | NvApp | nvapp.rs:104-105 | `installed_version()` (registry walk) runs twice. |
+| S1 | CoreMain + Cli | main.rs:415-416; cli.rs:USAGE | Exit code 5 (/scan updates) and 64 (usage) are not in charter list (0/1/2/3). Charter says 0,1,2,3. Either document in charter (orchestrator decides) or map to charter codes. Current docs and code agree, so not a bug. |
+| S2 | CoreMain | main.rs:401-407 | `waiting` uses substring match of component names (`contains` both ways). Short names can match wrong rows. Prefer compare by device/instance id. |
+| S3 | CoreMain | main.rs:487 + 500 | `wupolicy::finalize()` runs twice on normal path (line 487 and main() line 501). Harmless; one call is cleaner. |
+| S4 | CoreMain | main.rs:265-266 | println! with embedded newline literal; cosmetic. |
+| S5 | Inst | installer.rs:346-349 | WindowsUpdate short-circuits to Skipped; main handles WU before calling install, so OK. Keep a test that asserts main path never hits it. |
+
+## Status of earlier findings (from previous REVIEW.md rev)
+| # | Now | Evidence |
+|---|-----|----------|
+| R1 (Restore/nStatus compile) | FIXED | cargo check: no installer.rs errors. |
+| R2 (WU never installed) | FIXED in main.rs:315-347 (calls wupdater::install_updates, 0x80240022 catalog fallback). Installer still returns Skipped for WU kind by design. |
+| R3 (WU installed None) | OPEN -> B3 |
+| R4 (catalog .cab via zip) | FIXED: installer.rs:217-236 `is_cab` (MSCF magic) -> `expand.exe -F:*`; zip path only for zip. |
+| S8 (signer substring match) | FIXED: installer.rs:37-40 exact CN compare (`eq_ignore_ascii_case`). |
+| S9 (TOCTOU in %TEMP%) | FIXED: installer.rs:346-360 `secure_run_dir` under ProgramData, protected DACL, fresh name. |
+| S12 (admin check blocks dry-run) | FIXED: main.rs:192 `!dry && !is_admin`. |
+
+Not re-verified in this pass (owners still in progress): pnpinv.rs, scan.rs, report.rs, types.rs, provider.rs in depth; rest of installer.rs (ZipThenSetup extract/containment, timeouts). installer.rs unit tests reported green by Inst (19 passed) on earlier tree.
+
+## Re-review round (Inst changes)
+- installer.rs:294-313 `only_normal_components`: rejects `:` (ADS), CON/PRN/AUX/NUL, COM1-9, LPT1-9 (with extension). Correct. Inst S-11 closed.
+- installer.rs:355-357 `run_with_timeout` delegates to install_guard, whole seconds, min 1 s. Correct.
+- `cargo check` clean at time of review.
+- Real installs not run; installer tests reported green by Inst (20 passed), not re-run by me.
 
 ## Verified OK
-version.rs (numeric compare, leading zeros, pre-release, never panics, tests cover 621.14 conversion); scan.rs mapping & WMI property names; amd_gpu/nvapp/amd_chipset regex+compare logic; http https-only on every redirect hop; installer exit-code map, zip-slip protection.
+- main.rs `gather_with`: provider Err and panic isolated; test `one_offline_or_panicking_provider_does_not_abort_others`.
+- main.rs admin gate (exit 3) before any install; WU pause guard lifecycle.
+- cli.rs: flags, `/scan`, `--only gigabyte`, `--no-launch`, `--no-gcc`, negative cases tested.
+- install_guard.rs `run_with_timeout`: exit code, timeout with tree kill (`taskkill /T /F`), missing exe error; tests present.
+- installer.rs `map_exit_code` (0, 3010/1641 reboot, 259 staged) and `secure_run_dir`.

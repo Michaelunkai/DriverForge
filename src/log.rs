@@ -10,12 +10,16 @@ fn sink() -> &'static Mutex<Option<File>> {
     SINK.get_or_init(|| Mutex::new(None))
 }
 
-/// Default log path: %ProgramData%/DriverForge/logs/run-<timestamp>.log
+/// Folder for every file DriverForge keeps between runs (logs, snapshots, markers, caches):
+/// `<exe folder>\.state`. Never on C: when the exe is not on C: - DriverForge leaves nothing on C:.
+pub fn state_dir() -> PathBuf {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_else(std::env::temp_dir).join(".state")
+}
+
+/// Default log path: <exe folder>/.state/logs/run-<timestamp>.log
+#[allow(dead_code)]
 pub fn default_path() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join("DriverForge").join("logs")
+    state_dir().join("logs")
         .join(format!("run-{}.log", chrono::Local::now().format("%Y%m%d-%H%M%S")))
 }
 
@@ -47,7 +51,7 @@ pub fn init(path: &Path) {
 
 fn write(level: &str, m: &str) {
     let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
-    let line = format!("{ts} {level:<5} {m}");
+    let line = format!("{ts} {level:<5} {m}{SOURCE_TAG}");
     let mut g = sink().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(f) = g.as_mut() {
         let _ = writeln!(f, "{line}");
@@ -62,6 +66,35 @@ fn write(level: &str, m: &str) {
     }
 }
 
+/// Live progress line: written to the file and to stderr immediately (no buffering), under one lock.
+pub fn progress(m: &str) {
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let line = format!("{ts} INFO  {m}{SOURCE_TAG}");
+    let mut g = sink().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(f) = g.as_mut() {
+        let _ = writeln!(f, "{line}");
+        let _ = f.flush();
+    }
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "{m}");
+    let _ = err.flush();
+}
+
+/// Suffix the exe puts on every line it writes to the log file (audit proof of origin).
+pub const SOURCE_TAG: &str = " source=exe";
+
+/// Audit: every log line that mentions AMD must end with `source=exe`.
+/// Returns the offending lines (empty = all AMD action lines were written by the exe).
+#[allow(dead_code)]
+pub fn audit_amd_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| l.starts_with("20") && l.len() > 20 && l.as_bytes()[4] == b'-') // timestamped log lines only (console banner is not a log line)
+        .filter(|l| l.to_ascii_lowercase().contains("amd"))
+        .filter(|l| !l.trim_end().ends_with("source=exe"))
+        .map(|l| l.to_string())
+        .collect()
+}
+
 pub fn info(m: &str) { write("INFO", m); }
 pub fn warn(m: &str) { write("WARN", m); }
 pub fn err(m: &str) { write("ERR", m); }
@@ -70,8 +103,12 @@ pub fn err(m: &str) { write("ERR", m); }
 mod tests {
     use super::*;
 
+    /// The sink is process-global; tests that call `init` must not interleave.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn writes_file_and_threads() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("df-log-test-{}", std::process::id()));
         let p = dir.join("nested").join("t.log");
         init(&p);
@@ -87,7 +124,53 @@ mod tests {
     }
 
     #[test]
-    fn bad_path_no_panic() { init(Path::new("Z:/nonexistent-\0/x.log")); info("still ok"); }
+    fn bad_path_no_panic() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init(Path::new("Z:/nonexistent-\0/x.log"));
+        info("still ok");
+        warn("still ok warn");
+        err("still ok err");
+    }
+
+    #[test]
+    fn audit_amd_lines_flags_untagged() {
+        let good = "2026-11-23 18:00:00 INFO  AMD chipset: installed 1 -> latest 2 source=exe\n\
+                    2026-11-23 18:00:01 INFO  unrelated line source=exe\n";
+        assert!(audit_amd_lines(good).is_empty());
+        let bad = "2026-11-23 18:00:00 INFO  AMD chipset: install ok\n";
+        assert_eq!(audit_amd_lines(bad).len(), 1);
+    }
+
+    #[test]
+    fn exe_logger_tags_every_amd_action_line() {
+        let _g = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("df-audit-test-{}", std::process::id()));
+        let p = dir.join("a.log");
+        init(&p);
+        info("AMD chipset: installing 8.09");
+        warn("AMD GPU: skipped");
+        progress("AMD Ryzen Master: installed 2.14");
+        err("amd ppm plan failed");
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(s.lines().filter(|l| l.to_ascii_lowercase().contains("amd")).count(), 4);
+        assert!(audit_amd_lines(&s).is_empty(), "untagged: {:?}", audit_amd_lines(&s));
+        assert_eq!(s.lines().filter(|l| l.ends_with("source=exe")).count(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Live audit of the log of a real exe run:
+    /// DF_LIVE_LOG=C:\Temp\DriverForge.log cargo test --release live_log_amd_lines_source_exe -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn live_log_amd_lines_source_exe() {
+        let p = std::env::var("DF_LIVE_LOG").unwrap_or_else(|_| "C:/Temp/DriverForge.log".into());
+        let s = std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("cannot read {p}: {e}"));
+        let amd = s.lines().filter(|l| l.to_ascii_lowercase().contains("amd")).count();
+        assert!(amd > 0, "no AMD lines in {p}");
+        let bad = audit_amd_lines(&s);
+        assert!(bad.is_empty(), "{} AMD lines not source=exe, first: {:?}", bad.len(), bad.first());
+        println!("AUDIT OK: {amd} AMD lines, all source=exe");
+    }
 
     #[test]
     fn default_path_shape() {

@@ -50,16 +50,24 @@ fn parse(v: &str) -> Parsed {
         }
     }
     let toks: Vec<(bool, String)> = toks.into_iter().filter(|(_, t)| !t.is_empty()).collect();
-    let mut nums = Vec::new();
-    let mut i = 0;
-    while i < toks.len() && toks[i].0 {
-        nums.push(strip_zeros(&toks[i].1));
-        i += 1;
-    }
-    let mut pre = None;
-    if i < toks.len() && is_pre_word(&toks[i].1) {
-        let tail: Vec<String> = toks[i + 1..].iter().filter(|(d, _)| *d).map(|(_, t)| strip_zeros(t)).collect();
-        pre = Some(tail);
+    // Leading label words ("Version", "GCC") are skipped until the first number.
+    // Numbers continue until a letter run that is not a pre-release word ("WHQL", "build").
+    // A pre-release word after numbers starts the pre tail; numbers after it are kept.
+    let mut nums: Vec<String> = Vec::new();
+    let mut pre: Option<Vec<String>> = None;
+    for (is_digit, t) in &toks {
+        if *is_digit {
+            match pre.as_mut() {
+                Some(p) => p.push(strip_zeros(t)),
+                None => nums.push(strip_zeros(t)),
+            }
+        } else if pre.is_none() && is_pre_word(t) {
+            if !nums.is_empty() { pre = Some(Vec::new()); }
+        } else if nums.is_empty() {
+            continue;
+        } else {
+            break;
+        }
     }
     Parsed { nums, pre }
 }
@@ -74,8 +82,11 @@ pub fn cmp(a: &str, b: &str) -> Ordering {
     })
 }
 
+/// True when `latest` carries a version and is strictly greater than `installed`.
+/// Unparseable `latest` (no digits) is never newer. Empty/unparseable `installed`
+/// counts as older than any real `latest`.
 pub fn is_newer(latest: &str, installed: &str) -> bool {
-    cmp(latest, installed) == Ordering::Greater
+    !parse(latest).nums.is_empty() && cmp(latest, installed) == Ordering::Greater
 }
 
 /// Windows driver version 32.0.16.2114 -> NVIDIA version 621.14.
@@ -140,6 +151,105 @@ mod tests {
     #[test] fn antisymmetric() {
         for (a, b) in [("1.2", "1.10"), ("2-beta", "2"), ("", "0")] {
             assert_eq!(cmp(a, b), cmp(b, a).reverse());
+        }
+    }
+
+    // GIGABYTE Control Center date-style versions: YY.MM.DD.NN
+    #[test] fn gcc_month_11_over_10() { assert_eq!(cmp("26.11.05.01", "26.10.21.01"), Greater); }
+    #[test] fn gcc_is_newer() { assert!(is_newer("26.11.05.01", "26.10.21.01")); }
+    #[test] fn gcc_not_newer_reverse() { assert!(!is_newer("26.10.21.01", "26.11.05.01")); }
+    #[test] fn gcc_equal_not_newer() { assert!(!is_newer("26.11.05.01", "26.11.05.01")); }
+    #[test] fn gcc_day_vs_month_order() { assert_eq!(cmp("26.11.5.1", "26.10.21.1"), Greater); }
+    #[test] fn gcc_day_not_lex() { assert_eq!(cmp("26.11.05.10", "26.11.05.9"), Greater); }
+    #[test] fn gcc_build_increment() { assert_eq!(cmp("26.11.05.02", "26.11.05.01"), Greater); }
+    #[test] fn gcc_year_rollover() { assert_eq!(cmp("27.01.01.01", "26.12.31.99"), Greater); }
+    #[test] fn gcc_month_rollover() { assert_eq!(cmp("26.12.01.01", "26.11.30.99"), Greater); }
+    #[test] fn gcc_padding_equal() { assert_eq!(cmp("26.11.05.01", "26.11.5.1"), Equal); }
+    #[test] fn gcc_huge_build() { assert_eq!(cmp("26.11.05.99999999999999999999", "26.11.05.1"), Greater); }
+    #[test] fn gcc_with_label() { assert_eq!(cmp("Version 26.11.05.01", "26.10.21.01"), Greater); }
+    #[test] fn gcc_with_gigabyte_label() { assert!(is_newer("GCC 26.11.05.01", "GCC 26.10.21.01")); }
+    #[test] fn gcc_label_trailing_word() { assert_eq!(cmp("26.11.05.01 build 7", "26.11.05.01"), Equal); }
+    #[test] fn label_before_beta_number() { assert_eq!(cmp("beta 2.0", "2.0"), Equal); }
+    #[test] fn label_only_is_empty() { assert_eq!(cmp("Version", ""), Equal); }
+    #[test] fn beta_after_label() { assert_eq!(cmp("GCC 26.11.05.01-beta", "26.11.05.01"), Less); }
+    #[test] fn beta_dot_separator() { assert_eq!(cmp("26.11.05.01.beta", "26.11.05.01"), Less); }
+
+    // is_newer policy for junk
+    #[test] fn junk_latest_never_newer() {
+        for junk in ["", " ", "garbage", "....", "---", "v", "abc"] {
+            assert!(!is_newer(junk, "26.10.21.01"), "junk latest {junk:?}");
+            assert!(!is_newer(junk, ""), "junk latest {junk:?} vs empty");
+        }
+    }
+    #[test] fn junk_installed_older_than_real() {
+        assert!(is_newer("26.11.05.01", ""));
+        assert!(is_newer("26.11.05.01", "unknown"));
+        assert!(is_newer("26.11.05.01", "???"));
+    }
+
+    // junk input never panics and never yields a bogus ordering
+    #[test] fn junk_inputs_no_panic() {
+        let long_digits = "9".repeat(10_000);
+        let long_dots = ".".repeat(10_000);
+        let samples = [
+            "", " ", "\0", "\n\t", "....", "---", "v", "V", "vv1", "v.1", "1..2", "．．", "２６.１１",
+            "é", "🙂", "26.11.05.01\u{0}", "\u{feff}26.11.05.01", "a\u{301}1", long_digits.as_str(), long_dots.as_str(),
+        ];
+        for a in samples {
+            for b in samples {
+                let _ = cmp(a, b);
+                let _ = is_newer(a, b);
+            }
+        }
+    }
+    #[test] fn zero_is_equal_to_empty() { assert_eq!(cmp("0", ""), Equal); assert_eq!(cmp("0.0.0", "00"), Equal); }
+    #[test] fn unicode_digits_ignored() { assert_eq!(cmp("２６.１１", ""), Equal); }
+
+    // Deterministic pseudo-random strings: antisymmetry and transitivity must hold.
+    fn lcg_strings(seed: u64, n: usize) -> Vec<String> {
+        const ALPHA: &[&str] = &["0", "1", "2", "9", ".", "-", " ", "v", "V", "a", "b", "r", "c", "e", "t", "beta", "rc", "pre", "x", "é"];
+        let mut s = seed;
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            let mut v = String::new();
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let len = (s >> 33) % 9;
+            for _ in 0..len {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                v.push_str(ALPHA[((s >> 33) as usize) % ALPHA.len()]);
+            }
+            out.push(v);
+        }
+        out
+    }
+    #[test] fn fuzz_antisymmetric() {
+        let xs = lcg_strings(7, 300);
+        for a in &xs {
+            for b in &xs {
+                assert_eq!(cmp(a, b), cmp(b, a).reverse(), "{a:?} vs {b:?}");
+            }
+        }
+    }
+    #[test] fn fuzz_transitive() {
+        let xs = lcg_strings(42, 120);
+        for a in &xs {
+            for b in &xs {
+                for c in &xs {
+                    if cmp(a, b) != Greater && cmp(b, c) != Greater {
+                        assert_ne!(cmp(a, c), Greater, "{a:?} <= {b:?} <= {c:?} but {a:?} > {c:?}");
+                    }
+                }
+            }
+        }
+    }
+    #[test] fn fuzz_is_newer_implies_cmp() {
+        for a in &lcg_strings(9, 150) {
+            for b in &lcg_strings(11, 150) {
+                if is_newer(a, b) {
+                    assert_eq!(cmp(a, b), Greater);
+                    assert!(!parse(a).nums.is_empty());
+                }
+            }
         }
     }
 }

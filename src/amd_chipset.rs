@@ -5,6 +5,19 @@ use crate::types::{Candidate, Device, InstallKind};
 use regex::Regex;
 
 const PAGE_URL: &str = "https://www.amd.com/en/support/downloads/drivers.html/chipsets/am5/x870.html";
+/// Primary page first, then 2 fallback mirrors (other AMD chipset pages that list the same unified package).
+pub const PAGE_URLS: [&str; 3] = [
+    PAGE_URL,
+    "https://www.amd.com/en/support/downloads/drivers.html/chipsets/am5/b650.html",
+    "https://www.amd.com/en/support/downloads/drivers.html/chipsets/am4/x570.html",
+];
+
+/// Latest (version, url): every mirror tried, schema-checked, loud warning on format change, cached last-known-good.
+pub fn fetch_latest() -> Result<(String, String), String> {
+    crate::feedguard::resolve("amd_chipset", &PAGE_URLS, &crate::feedguard::cache_dir(),
+        &|u| crate::http::get_text(u), &|h| h.contains("amd_chipset_software") || h.contains("drivers.amd.com"), &parse_latest)
+        .map(|o| o.value)
+}
 const UNINSTALL: [&str; 2] = [
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
     r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
@@ -61,6 +74,57 @@ fn registry_entries() -> Vec<(String, String)> {
     out
 }
 
+/// Original INF names that belong to the AMD chipset package.
+const CHIPSET_INFS: [&str; 10] = [
+    "amdpsp", "amdgpio", "amdi2c", "amdppm", "amdsmbus", "amdpmf", "amdfendr", "amdacpbus", "amdusb", "amdpcibridge",
+];
+
+/// Highest AMD chipset driver version in `pnputil /enum-drivers` output.
+pub fn parse_pnputil(out: &str) -> Option<String> {
+    let mut best: Option<String> = None;
+    for block in out.split("
+
+").filter(|b| !b.trim().is_empty()) {
+        let (mut orig, mut ver, mut prov) = (String::new(), String::new(), String::new());
+        for line in block.lines() {
+            let Some((k, v)) = line.split_once(':') else { continue };
+            let v = v.trim();
+            match k.trim().to_ascii_lowercase().as_str() {
+                "original name" => orig = v.to_ascii_lowercase(),
+                "provider name" => prov = v.to_ascii_lowercase(),
+                "driver version" => ver = v.split_whitespace().last().unwrap_or("").to_string(),
+                _ => {}
+            }
+        }
+        let stem = orig.trim_end_matches(".inf");
+        if (prov.contains("advanced micro devices") || prov.contains("amd"))
+            && CHIPSET_INFS.contains(&stem)
+            && !ver.is_empty()
+            && best.as_ref().map_or(true, |b| crate::version::is_newer(&ver, b))
+        {
+            best = Some(ver);
+        }
+    }
+    best
+}
+
+fn pnputil_version() -> Option<String> {
+    use std::os::windows::process::CommandExt;
+    let o = std::process::Command::new("pnputil").arg("/enum-drivers").creation_flags(0x0800_0000).output().ok()?;
+    parse_pnputil(&String::from_utf8_lossy(&o.stdout))
+}
+
+/// Registry version of the AMD chipset package right now.
+pub fn installed_now() -> Option<String> {
+    pick_installed(&registry_entries())
+}
+
+/// The AMD exe returns 2 when its second Windows Installer pass is refused (error 1625) although the
+/// MSI itself installed fine; treat that as success only if the registry now shows the wanted version.
+pub fn exit_ok_after_install(code: i32, installed: Option<&str>, latest: &str) -> bool {
+    code == 2 && installed.map_or(false, |i| !crate::version::is_newer(latest, i))
+}
+
 /// Build the candidate when the page offers a newer (or any, if none installed) package.
 pub fn build_candidate(installed: Option<String>, latest: Option<(String, String)>) -> Vec<Candidate> {
     let Some((ver, url)) = latest else { return vec![] };
@@ -78,7 +142,7 @@ pub fn build_candidate(installed: Option<String>, latest: Option<(String, String
         sha256: None,
         size_bytes: None,
         kind: InstallKind::ExeSilent,
-        silent_args: vec!["/S".into()],
+        silent_args: vec!["-install".into()],
         needs_reboot_hint: true,
     }]
 }
@@ -87,18 +151,34 @@ struct P;
 impl Provider for P {
     fn name(&self) -> &'static str { "amd_chipset" }
     fn check(&self, _d: &[Device]) -> Result<Vec<Candidate>, String> {
-        let installed = pick_installed(&registry_entries());
-        let html = crate::http::get_text(PAGE_URL)?;
-        let latest = parse_latest(&html).ok_or("no chipset package link on AMD page")?;
+        crate::log::progress("AMD chipset: reading installed package from registry");
+        let pnp = pnputil_version();
+        let installed = pick_installed(&registry_entries()).or(pnp.clone());
+        crate::log::progress(&format!("AMD chipset: pnputil driver version {}", pnp.as_deref().unwrap_or("none")));
+        crate::log::progress("AMD chipset: fetching AMD X870 chipset page");
+        let latest = fetch_latest()?;
+        crate::log::progress(&format!(
+            "AMD chipset: installed {} -> latest {}",
+            installed.as_deref().unwrap_or("none"),
+            latest.0
+        ));
         crate::provider::note_app("AMD Chipset Software", installed.as_deref(), Some(&latest.0));
         Ok(build_candidate(installed, Some(latest)))
     }
 }
 /// Repair mode (--reinstall chipset): the latest package regardless of what is installed.
 pub fn forced() -> Result<Vec<Candidate>, String> {
-    let html = crate::http::get_text(PAGE_URL)?;
-    let latest = parse_latest(&html).ok_or("no chipset package link on AMD page")?;
+    let latest = fetch_latest()?;
+    let installed = pick_installed(&registry_entries()).or(pnputil_version());
+    if forced_is_noop(installed.as_deref(), &latest.0) {
+        crate::log::progress("AMD chipset: already at latest; forced reinstall skipped (AMD's own second MSI pass is known to fail with code 1720)");
+        return Ok(vec![]);
+    }
     Ok(build_candidate(None, Some(latest)))
+}
+/// A same-version forced reinstall only triggers AMD's vendor MSI error 1720, so it is skipped.
+pub fn forced_is_noop(installed: Option<&str>, latest: &str) -> bool {
+    installed.map_or(false, |i| !crate::version::is_newer(latest, i))
 }
 pub fn provider() -> Box<dyn Provider> { Box::new(P) }
 
@@ -107,6 +187,12 @@ mod tests {
     use super::*;
     const HTML: &str = r#"<a href="https://drivers.amd.com/drivers/amd_chipset_software_8.09.28.1124.exe">x</a>
         <a href="https://drivers.amd.com/drivers/amd_npu.exe">n</a>"#;
+    #[test]
+    fn forced_noop_when_current() {
+        assert!(forced_is_noop(Some("8.09.28.1124"), "8.09.28.1124"));
+        assert!(!forced_is_noop(Some("8.01.00.0"), "8.09.28.1124"));
+        assert!(!forced_is_noop(None, "8.09.28.1124"));
+    }
     #[test]
     fn parses_latest() {
         let (v, u) = parse_latest(HTML).unwrap();
@@ -126,17 +212,67 @@ mod tests {
         assert_eq!(pick_installed(&e).as_deref(), Some("8.09.28.1124"));
     }
     #[test]
+    fn parses_pnputil() {
+        let s = "Published Name:     oem12.inf
+Original Name:      amdpsp.inf
+Provider Name:     Advanced Micro Devices, Inc.
+Class Name:        System devices
+Driver Version:    03/05/2024 5.17.0.0
+
+Published Name:     oem13.inf
+Original Name:      amdgpio3.inf
+Provider Name:     Advanced Micro Devices, Inc.
+Driver Version:    01/01/2024 2.2.0.130
+
+Published Name:     oem14.inf
+Original Name:      amdppm.inf
+Provider Name:     Advanced Micro Devices, Inc.
+Driver Version:    05/01/2024 6.1.1.0
+
+Published Name:     oem2.inf
+Original Name:      netwtw.inf
+Provider Name:     Intel
+Driver Version:    01/01/2024 99.0.0.0
+";
+        assert_eq!(parse_pnputil(s).as_deref(), Some("6.1.1.0"));
+        assert!(parse_pnputil("").is_none());
+    }
+    #[test]
     fn candidate_logic() {
         let l = parse_latest(HTML);
         assert!(build_candidate(Some("8.09.28.1124".into()), l.clone()).is_empty());
         let c = build_candidate(Some("8.01.00.0".into()), l.clone());
-        assert_eq!(c[0].silent_args, vec!["/S"]);
+        assert_eq!(c[0].silent_args, vec!["-install"]);
         assert_eq!(build_candidate(None, l).len(), 1);
+    }
+    #[test]
+    fn has_two_fallbacks() {
+        assert_eq!(PAGE_URLS.len(), 3);
+        assert_eq!(PAGE_URLS[0], PAGE_URL);
+    }
+    #[test]
+    #[ignore]
+    fn live_latest_version() {
+        let (v, u) = fetch_latest().unwrap();
+        println!("LATEST_CHIPSET_VERSION={v} {u}");
+        assert!(!v.is_empty());
     }
     #[test]
     #[ignore]
     fn live() {
         let c = provider().check(&[]).unwrap();
         println!("{:?}", c);
+    }
+}
+
+#[cfg(test)]
+mod exit2_tests {
+    use super::exit_ok_after_install;
+    #[test]
+    fn exit2_ok_only_when_version_present() {
+        assert!(exit_ok_after_install(2, Some("8.09.28.1124"), "8.09.28.1124"));
+        assert!(!exit_ok_after_install(2, Some("8.02"), "8.09.28.1124"));
+        assert!(!exit_ok_after_install(2, None, "8.09.28.1124"));
+        assert!(!exit_ok_after_install(1, Some("8.09.28.1124"), "8.09.28.1124"));
     }
 }

@@ -3,11 +3,14 @@
 
 use crate::types::{Candidate, InstallKind, Outcome};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const INSTALL_TIMEOUT: Duration = Duration::from_secs(20 * 60);
-const SIGNER_ALLOWLIST: [&str; 9] = [
+/// Upper bound on total bytes a single archive may expand to (zip-bomb guard).
+const MAX_EXTRACT_BYTES: u64 = 4 << 30;
+const SIGNER_ALLOWLIST: [&str; 11] = [
+    "GIGA-BYTE TECHNOLOGY CO., LTD.",
+    "GIGA-BYTE TECHNOLOGY CO.,LTD.",
     "NVIDIA Corporation",
     "NVIDIA",
     "Advanced Micro Devices, Inc.",
@@ -57,6 +60,7 @@ pub fn file_name_from_url(url: &str) -> String {
 }
 
 /// Download directory for a vendor under a temp root.
+#[allow(dead_code)]
 pub fn work_dir(root: &Path, vendor: &str) -> PathBuf {
     root.join("DriverForge").join(safe_component(vendor))
 }
@@ -67,13 +71,9 @@ pub fn build_command(c: &Candidate, file: &Path, extracted: Option<&Path>) -> Re
     match c.kind {
         InstallKind::ExeSilent => Ok((file.to_path_buf(), c.silent_args.clone())),
         InstallKind::Msi => {
-            let mut a = vec!["/i".to_string(), file.display().to_string()];
-            if c.silent_args.is_empty() {
-                a.push("/qn".into());
-                a.push("/norestart".into());
-            } else {
-                a.extend(c.silent_args.iter().cloned());
-            }
+            let mut a = crate::msi_guard::install_args(&file.display().to_string());
+            // Extra candidate args are appended; UI-showing switches are never allowed (no installer dialog ever).
+            a.extend(c.silent_args.iter().filter(|s| !matches!(s.to_ascii_lowercase().as_str(), "/qb" | "/qb!" | "/passive" | "/qr" | "/qf")).cloned());
             Ok((sys32("msiexec.exe"), a))
         }
         InstallKind::ZipThenSetup => {
@@ -82,13 +82,113 @@ pub fn build_command(c: &Candidate, file: &Path, extracted: Option<&Path>) -> Re
             Ok((setup, c.silent_args.clone()))
         }
         InstallKind::WindowsUpdate => Err("WindowsUpdate candidates are installed via wupdater".into()),
+        InstallKind::Winget => Err("winget candidates are installed via peripherals::install".into()),
     }
 }
 
 /// pnputil arguments to install every INF below `dir`.
+#[allow(dead_code)]
 pub fn pnputil_args(dir: &Path) -> Vec<String> {
     let inf = dir.join("*.inf");
     vec!["/add-driver".into(), inf.display().to_string(), "/subdirs".into(), "/install".into()]
+}
+
+/// Install every INF below `dir` with DiInstallDriverW. Returns an exit-code-style value:
+/// 0 = installed, 3010 = installed, reboot required. Any API failure is an Err.
+fn install_infs(dir: &Path) -> Result<i32, String> {
+    let mut infs = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).map_err(|e| format!("read_dir: {e}"))?.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p.extension().map(|x| x.eq_ignore_ascii_case("inf")).unwrap_or(false) {
+                infs.push(p);
+            }
+        }
+    }
+    if infs.is_empty() {
+        return Err("no .inf files to install".into());
+    }
+    let before = oem_infs();
+    let mut reboot = false;
+    for inf in &infs {
+        match win::di_install_driver(inf) {
+            Ok(r) => {
+                reboot |= r;
+                crate::log::info(&format!("DiInstallDriver ok: {} (reboot={r})", inf.display()));
+            }
+            Err(e) => {
+                let note = rollback_new_oem(&before, &infs);
+                return Err(format!("{e}; {note}"));
+            }
+        }
+    }
+    Ok(if reboot { 3010 } else { 0 })
+}
+
+/// Safety rule: a rollback may remove ONLY an oem INF that is byte-identical to an INF of the package
+/// being installed. Any other new oem INF (another installer, Windows Update, AMD chipset/GPU/Ryzen
+/// software installing at the same time) is never touched.
+pub(crate) fn rollback_selection(new: &[(String, Vec<u8>)], ours: &[Vec<u8>]) -> Vec<String> {
+    new.iter()
+        .filter(|(_, b)| !b.is_empty() && ours.iter().any(|o| o == b))
+        .map(|(n, _)| n.clone())
+        .collect()
+}
+
+/// Names of oem*.inf currently staged in the driver store.
+fn oem_infs() -> std::collections::BTreeSet<String> {
+    let mut s = std::collections::BTreeSet::new();
+    let wd = std::env::var("SystemRoot").unwrap_or_else(|_| "C:/Windows".into());
+    if let Ok(rd) = std::fs::read_dir(Path::new(&wd).join("INF")) {
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if n.starts_with("oem") && n.ends_with(".inf") {
+                s.insert(n);
+            }
+        }
+    }
+    s
+}
+
+/// Remove every oem INF that appeared since `before` (partial install of a failed package).
+/// Returns "rolled back (N oem INF removed)" or "rollback not possible: reason".
+pub(crate) fn rollback_new_oem(before: &std::collections::BTreeSet<String>, ours: &[PathBuf]) -> String {
+    let wd = std::env::var("SystemRoot").unwrap_or_else(|_| "C:/Windows".into());
+    let cand: Vec<(String, Vec<u8>)> = oem_infs()
+        .difference(before)
+        .map(|n| (n.clone(), std::fs::read(Path::new(&wd).join("INF").join(n)).unwrap_or_default()))
+        .collect();
+    let our_bytes: Vec<Vec<u8>> = ours.iter().filter_map(|p| std::fs::read(p).ok()).collect();
+    let new = rollback_selection(&cand, &our_bytes);
+    if new.is_empty() {
+        return "rolled back (nothing had been staged)".into();
+    }
+    let mut removed = 0;
+    let mut errs = Vec::new();
+    for n in &new {
+        let p = Path::new(&wd).join("INF").join(n);
+        let amd = crate::amd_guard::is_amd_inf(&std::fs::read(&p).unwrap_or_default());
+        if let Err(e) = crate::amd_guard::uninstall_allowed(amd, None, None) {
+            crate::log::info(&format!("rollback: kept {n}: {e}"));
+            errs.push(format!("{n}: {e}"));
+            continue;
+        }
+        match win::di_uninstall_driver(&p) {
+            Ok(_) => {
+                removed += 1;
+                crate::log::info(&format!("rollback: removed staged {n}"));
+            }
+            Err(e) => errs.push(e),
+        }
+    }
+    if errs.is_empty() {
+        format!("rolled back ({removed} staged oem INF removed)")
+    } else {
+        format!("rollback not possible: {}", errs.join(" | "))
+    }
 }
 
 fn find_setup(dir: &Path) -> Option<PathBuf> {
@@ -210,58 +310,76 @@ fn check_contained(dest: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// True when the path is only plain names: no root, no drive prefix, no `..`, no `.`.
+fn only_normal_components(p: &Path) -> bool {
+    use std::path::Component;
+    if p.as_os_str().is_empty() || !p.components().all(|c| matches!(c, Component::Normal(_))) {
+        return false;
+    }
+    // Reject alternate data streams ("name:stream") and Windows device names (CON, NUL, COM1...).
+    p.components().all(|c| match c {
+        Component::Normal(s) => {
+            let s = s.to_string_lossy();
+            if s.contains(':') {
+                return false;
+            }
+            let stem = s.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+            let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit() && stem.as_bytes()[3] != b'0');
+            !reserved
+        }
+        _ => false,
+    })
+}
+
 /// Pure-Rust zip extraction with zip-slip protection. Returns number of files.
 pub fn extract_zip(zip_path: &Path, dest: &Path) -> Result<usize, String> {
+    use std::io::Read;
     let f = std::fs::File::open(zip_path).map_err(|e| format!("open zip: {e}"))?;
     let mut ar = zip::ZipArchive::new(f).map_err(|e| format!("bad zip: {e}"))?;
     std::fs::create_dir_all(dest).map_err(|e| format!("mkdir: {e}"))?;
     let mut n = 0;
+    let mut total: u64 = 0;
     for i in 0..ar.len() {
         let mut ent = ar.by_index(i).map_err(|e| format!("zip entry: {e}"))?;
         let rel = match ent.enclosed_name() {
-            Some(p) => p,
-            None => return Err(format!("unsafe path in archive: {}", ent.name())),
+            Some(p) if only_normal_components(&p) => p,
+            _ => return Err(format!("unsafe path in archive: {}", ent.name())),
         };
         let out = dest.join(rel);
         if ent.is_dir() {
             std::fs::create_dir_all(&out).map_err(|e| format!("mkdir: {e}"))?;
         } else {
+            let declared = ent.size();
+            total = total.checked_add(declared).ok_or("archive size overflow")?;
+            if total > MAX_EXTRACT_BYTES {
+                return Err(format!("archive expands beyond {MAX_EXTRACT_BYTES} bytes"));
+            }
             if let Some(p) = out.parent() {
                 std::fs::create_dir_all(p).map_err(|e| format!("mkdir: {e}"))?;
             }
             let mut w = std::fs::File::create(&out).map_err(|e| format!("create: {e}"))?;
-            std::io::copy(&mut ent, &mut w).map_err(|e| format!("extract: {e}"))?;
+            // Read at most the declared size + 1 so a lying header cannot expand without bound.
+            let written = std::io::copy(&mut (&mut ent).take(declared + 1), &mut w).map_err(|e| format!("extract: {e}"))?;
+            if written != declared {
+                return Err(format!("archive entry size mismatch: {}", out.display()));
+            }
             n += 1;
         }
     }
     Ok(n)
 }
 
-/// Run a program with a timeout; returns exit code.
+/// Run a program with a timeout (whole process tree killed on timeout); returns exit code.
+/// Delegates to `install_guard::run_with_timeout`, which works in whole seconds (minimum 1s here).
 pub fn run_with_timeout(prog: &Path, args: &[String], timeout: Duration) -> Result<i32, String> {
-    let mut child = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("cannot start {}: {e}", prog.display()))?;
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => return Ok(st.code().unwrap_or(-1)),
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    let _ = std::process::Command::new(sys32("taskkill.exe")).args(["/F", "/T", "/PID", &child.id().to_string()]).output();
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format!("timed out after {}s", timeout.as_secs()));
-                }
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            Err(e) => return Err(format!("wait failed: {e}")),
-        }
-    }
+    let exe = prog.to_str().ok_or_else(|| format!("non-UTF-8 path: {}", prog.display()))?;
+    crate::install_guard::kill_strays_logged("before install");
+    let r = crate::install_guard::run_with_heartbeat(exe, args, timeout.as_secs().max(1), Some(Duration::from_secs(10)), |elapsed| {
+        crate::log::info(&format!("  still running... {}s elapsed", elapsed.as_secs()));
+    });
+    crate::install_guard::kill_strays_logged("after install");
+    r
 }
 
 // ------------------------------------------------------------------ public
@@ -273,19 +391,120 @@ pub fn install(c: &Candidate, dry_run: bool) -> Outcome {
     if let InstallKind::WindowsUpdate = c.kind {
         return Outcome::Skipped("handled by Windows Update sweep".into());
     }
+    if let InstallKind::Winget = c.kind {
+        return crate::peripherals::install(c, false);
+    }
     let dir = match secure_run_dir(&c.vendor) {
         Ok(d) => d,
         Err(e) => return Outcome::Failed(format!("cannot create protected work folder: {e}")),
     };
     let out = install_in(c, &dir, INSTALL_TIMEOUT, true);
-    let _ = std::fs::remove_dir_all(&dir);
+    // Remove the whole DriverForge-<pid>-<nanos> root, not only the vendor sub-folder: nothing left on C:.
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
     out
+}
+
+/// Remove DriverForge work roots left on C: by earlier runs that were killed before cleanup:
+/// ProgramData\DriverForge-<pid>-<nanos> (any pid but ours) and DriverForgeInstTest_* in C:\Temp / %TEMP%.
+/// Returns how many were removed. Never touches anything else.
+pub fn purge_stale_work_dirs(all_debris: bool) -> usize {
+    let me = format!("DriverForge-{}-", std::process::id());
+    let mut roots: Vec<(PathBuf, bool)> = Vec::new();
+    if let Some(pd) = std::env::var_os("ProgramData") { roots.push((PathBuf::from(pd), true)); }
+    roots.push((PathBuf::from(r"C:\Temp"), false));
+    roots.push((std::env::temp_dir(), false));
+    let mut n = 0;
+    // Legacy state folder of older DriverForge builds (state now lives next to the exe): nothing left on C:.
+    if all_debris {
+        if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+            let legacy = PathBuf::from(la).join("DriverForge");
+            if legacy.is_dir() && std::fs::remove_dir_all(&legacy).is_ok() { n += 1; }
+        }
+    }
+    for (root, work) in roots {
+        let Ok(rd) = std::fs::read_dir(&root) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let stale = if work { is_work_root_name(&name) && !name.starts_with(&me) && !work_root_owner_alive(&name) } else if all_debris { is_temp_leftover_name(&name) } else { name.starts_with("DriverForgeInstTest_") };
+            if !stale { continue; }
+            let p = e.path();
+            let ok = if p.is_dir() { std::fs::remove_dir_all(&p).is_ok() } else { std::fs::remove_file(&p).is_ok() };
+            if ok { n += 1 }
+        }
+    }
+    n
+}
+
+/// Names in C:\Temp / %TEMP% that only DriverForge (its runs, its installers' logs, its test fixtures) creates.
+pub fn is_temp_leftover_name(name: &str) -> bool {
+    const PREFIX: &[&str] = &[
+        "DriverForgeInstTest_", "df-feed-", "df-bad-inf", "df-empty-inf", "df-oem-test", "df_core_cli", "df_http_",
+        "df_norun", "df_stray_test", "gccpkg-test-", "dd_vcredist_", "AMD_Chipset_Telemetry_LockCheck",
+    ];
+    PREFIX.iter().any(|p| name.starts_with(p))
+}
+
+#[cfg(test)]
+mod temp_leftover_tests {
+    #[test]
+    fn temp_leftover_names_only_driverforge() {
+        for n in ["DriverForgeInstTest_prot_1", "df-feed-cache-11292", "gccpkg-test-1-exe", "dd_vcredist_amd64_2026.log", "AMD_Chipset_Telemetry_LockCheck.log", "df_core_cli_3"] {
+            assert!(super::is_temp_leftover_name(n), "{n}");
+        }
+        for n in ["ccamDkUT", "dfx", "important.log", "DriverForge.log", "vcredist.exe"] {
+            assert!(!super::is_temp_leftover_name(n), "{n}");
+        }
+    }
+}
+
+/// True when the pid in "DriverForge-<pid>-<nanos>" is a running DriverForge process: its work root
+/// is live (another instance is installing from it) and must never be purged as stale.
+fn work_root_owner_alive(name: &str) -> bool {
+    let Some(pid) = name.strip_prefix("DriverForge-").and_then(|r| r.split('-').next()).and_then(|p| p.parse::<u32>().ok()) else { return false };
+    pid_image_is_driverforge(pid)
+}
+
+#[cfg(windows)]
+fn pid_image_is_driverforge(pid: u32) -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION};
+    if pid == 0 { return false; }
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(h);
+        ok && String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase().contains("driverforge")
+    }
+}
+#[cfg(not(windows))]
+fn pid_image_is_driverforge(_pid: u32) -> bool { false }
+
+#[cfg(test)]
+mod live_root_tests {
+    #[test]
+    fn live_instance_work_root_is_not_stale() {
+        // This test binary's own pid runs an image named driverforge-<hash>.exe: its root counts as live.
+        let me = format!("DriverForge-{}-1", std::process::id());
+        assert!(super::work_root_owner_alive(&me));
+        assert!(!super::work_root_owner_alive("DriverForge-4294967290-1"));
+        assert!(!super::work_root_owner_alive("DriverForge-abc-1"));
+    }
+}
+
+/// "DriverForge-<digits>-<digits>" exactly.
+pub fn is_work_root_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("DriverForge-") else { return false };
+    let mut parts = rest.split('-');
+    matches!((parts.next(), parts.next(), parts.next()), (Some(a), Some(b), None) if !a.is_empty() && !b.is_empty() && a.bytes().all(|c| c.is_ascii_digit()) && b.bytes().all(|c| c.is_ascii_digit()))
 }
 
 /// Create a brand-new, unpredictably named folder under ProgramData with a protected
 /// DACL (SYSTEM + Administrators only). Creation fails if the name already exists, and
 /// never falls back to a user-writable location.
-fn secure_run_dir(vendor: &str) -> Result<PathBuf, String> {
+pub(crate) fn secure_run_dir(vendor: &str) -> Result<PathBuf, String> {
     let pd = std::env::var_os("ProgramData").ok_or("ProgramData is not set")?;
     let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let dir = PathBuf::from(pd).join(format!("DriverForge-{}-{nanos}", std::process::id())).join(safe_component(vendor));
@@ -308,11 +527,31 @@ fn install_in(c: &Candidate, dir: &Path, timeout: Duration, enforce_sig: bool) -
     if let Err(e) = crate::http::download(&c.url, &file, c.sha256.as_deref()) {
         return Outcome::Failed(format!("download failed: {e}"));
     }
+    if let Some(d) = crate::sha1::digest_from_component(&c.component) {
+        if let Err(e) = crate::sha1::verify_file_b64(&file, &d) {
+            let _ = std::fs::remove_file(&file);
+            return Outcome::Failed(format!("catalog package hash check failed: {e}"));
+        }
+        crate::log::info("catalog package SHA-1 matches the published digest");
+    }
     run_downloaded(c, &file, dir, timeout, enforce_sig)
 }
 
 /// Verify and execute an already-downloaded file.
 fn run_downloaded(c: &Candidate, file: &Path, dir: &Path, timeout: Duration, enforce_sig: bool) -> Outcome {
+    // Forced same-version chipset repair: the AMD exe's second MSI pass fails (vendor VBScript error 1720). The
+    // cached msi reinstalls cleanly on its own (exit 0, no MsiInstaller error), so use it when it is there.
+    if c.component == "AMD Chipset Software" && c.installed.as_deref() == Some(c.latest.as_str()) {
+        let msi_path = Path::new(&crate::msi_guard::cache_dir()).join("AMD_Chipset_Drivers.msi"); let msi = msi_path.as_path();
+        if msi.is_file() {
+            let args: Vec<String> = ["/i", &msi.display().to_string(), "REINSTALL=ALL", "REINSTALLMODE=vomus", "/qn", "/norestart"].iter().map(|s| s.to_string()).collect();
+            crate::log::info("AMD chipset same-version repair: reinstalling the cached msi directly (no AMD exe second pass)");
+            return match run_with_timeout(&sys32("msiexec.exe"), &args, timeout) {
+                Ok(code) => map_exit_code(code),
+                Err(e) => Outcome::Failed(e),
+            };
+        }
+    }
     if let Some(r) = amd_hook(c, file, timeout, enforce_sig) {
         return match r {
             Ok(code) => match map_exit_code(code) {
@@ -351,7 +590,7 @@ fn run_downloaded(c: &Candidate, file: &Path, dir: &Path, timeout: Duration, enf
                 if let Err(e) = verify_catalogs(&ex) {
                     return Outcome::Failed(e);
                 }
-                run_with_timeout(&sys32("pnputil.exe"), &pnputil_args(&ex), timeout)
+                install_infs(&ex)
             } else {
                 return Outcome::Failed("archive has neither setup.exe nor .inf files".into());
             }
@@ -370,7 +609,14 @@ fn run_downloaded(c: &Candidate, file: &Path, dir: &Path, timeout: Duration, enf
         }
     };
     match result {
-        Ok(code) => match map_exit_code(code) {
+        Ok(code) => match map_exit_code(if c.component == "AMD Chipset Software"
+            && crate::amd_chipset::exit_ok_after_install(code, crate::amd_chipset::installed_now().as_deref(), &c.latest)
+        {
+            crate::log::info("AMD chipset exe exit 2 but registry shows the wanted version: counted as installed");
+            0
+        } else {
+            code
+        }) {
             Outcome::Installed if c.needs_reboot_hint => Outcome::InstalledRebootNeeded,
             o => o,
         },
@@ -446,6 +692,15 @@ fn amd_adrenalin_install(file: &Path, timeout: Duration, enforce_sig: bool) -> R
         args.insert(1, "-DRIVERONLY".to_string());
         r = amd_run(&setup, &args, timeout, dir_for_out(&root));
     }
+    // Hollow install: ATISetup lacks the Radeon Software app MSI, ccc2_install.exe in the package provides it.
+    if matches!(r, Ok(0) | Ok(3010)) && crate::amd_app::find_exe().is_none() {
+        crate::log::warn("AMD Software is hollow (RadeonSoftware.exe missing after install): running ccc2_install.exe from the package");
+        let rep = crate::amd_app::repair_hollow(&root, |p| {
+            if enforce_sig { verify_signed_allowed(p)?; }
+            crate::amd_app::run_ccc2(p, std::time::Duration::from_secs(600))
+        });
+        if let Err(e) = rep { crate::log::warn(&format!("Radeon Software repair failed: {e}")); }
+    }
     let _ = std::fs::remove_dir_all(&root);
     r
 }
@@ -484,6 +739,7 @@ pub fn judge_atisetup(exit: i32, out: &str) -> Result<i32, String> {
 }
 
 fn amd_run(setup: &Path, args: &[String], timeout: Duration, out_file: PathBuf) -> Result<i32, String> {
+    crate::install_guard::check_amd_switches(&setup.to_string_lossy(), args)?;
     let f = std::fs::File::create(&out_file).map_err(|e| format!("cannot create {}: {e}", out_file.display()))?;
     let f2 = f.try_clone().map_err(|e| e.to_string())?;
     let mut child = std::process::Command::new(setup)
@@ -511,7 +767,7 @@ fn amd_run(setup: &Path, args: &[String], timeout: Duration, out_file: PathBuf) 
     judge_atisetup(code, &text)
 }
 
-fn verify_signed_allowed(path: &Path) -> Result<(), String> {
+pub(crate) fn verify_signed_allowed(path: &Path) -> Result<(), String> {
     let signer = win::verify_authenticode(path)?;
     if signer_allowed(&signer) {
         Ok(())
@@ -618,6 +874,32 @@ mod win {
     }
 
     /// Verify with WinVerifyTrust, return the signer's simple display name.
+    /// Stage + install one INF through the newdev API (the API behind `pnputil /add-driver /install`).
+    /// Ok(reboot_needed). Fails with the Win32 error code, e.g. 0xE0000203 (no matching device is fine and reported as Ok).
+    pub fn di_install_driver(inf: &Path) -> Result<bool, String> {
+        use windows::Win32::Devices::DeviceAndDriverInstallation::{DiInstallDriverW, DIINSTALLDRIVER_FLAGS};
+        use windows::core::BOOL;
+        let w = wide(inf);
+        let mut reboot = BOOL(0);
+        let r = unsafe { DiInstallDriverW(None, PCWSTR(w.as_ptr()), DIINSTALLDRIVER_FLAGS(0), Some(&mut reboot)) };
+        match r {
+            Ok(()) => Ok(reboot.as_bool()),
+            Err(e) => Err(format!("DiInstallDriver {}: {e}", inf.display())),
+        }
+    }
+
+    pub fn di_uninstall_driver(inf: &Path) -> Result<bool, String> {
+        use windows::Win32::Devices::DeviceAndDriverInstallation::{DiUninstallDriverW, DIUNINSTALLDRIVER_FLAGS};
+        use windows::core::BOOL;
+        let w = wide(inf);
+        let mut reboot = BOOL(0);
+        let r = unsafe { DiUninstallDriverW(None, PCWSTR(w.as_ptr()), DIUNINSTALLDRIVER_FLAGS(0), Some(&mut reboot)) };
+        match r {
+            Ok(()) => Ok(reboot.as_bool()),
+            Err(e) => Err(format!("DiUninstallDriver {}: {e}", inf.display())),
+        }
+    }
+
     pub fn verify_authenticode(path: &Path) -> Result<String, String> {
         let w = wide(path);
         unsafe {
@@ -767,6 +1049,18 @@ mod tests {
     }
 
     #[test]
+    fn rollback_never_touches_foreign_oem_infs() {
+        let ours = vec![b"[Version] ours".to_vec()];
+        let new = vec![
+            ("oem11.inf".to_string(), b"[Version] ours".to_vec()),
+            ("oem12.inf".to_string(), b"[Version] AMD Ryzen app foreign".to_vec()),
+            ("oem13.inf".to_string(), Vec::new()),
+        ];
+        assert_eq!(rollback_selection(&new, &ours), vec!["oem11.inf".to_string()]);
+        assert!(rollback_selection(&new, &[]).is_empty());
+    }
+
+    #[test]
     fn arg_building() {
         let f = Path::new("C:/t/a.exe");
         let (p, a) = build_command(&cand(InstallKind::ExeSilent, &["-s", "-noreboot"]), f, None).unwrap();
@@ -774,7 +1068,8 @@ mod tests {
         assert_eq!(a, vec!["-s", "-noreboot"]);
         let (p, a) = build_command(&cand(InstallKind::Msi, &[]), Path::new("C:/t/a.msi"), None).unwrap();
         assert_eq!(p, sys32("msiexec.exe"));
-        assert_eq!(a, vec!["/i", "C:/t/a.msi", "/qn", "/norestart"]);
+        assert_eq!(a, vec!["/i", "C:/t/a.msi", "/qn", "/norestart", "REBOOT=ReallySuppress"]);
+        assert!(crate::msi_guard::is_silent(&a));
         assert!(build_command(&cand(InstallKind::ZipThenSetup, &[]), f, None).is_err());
         assert!(build_command(&cand(InstallKind::WindowsUpdate, &[]), f, None).is_err());
         let pa = pnputil_args(Path::new("C:/x"));
@@ -831,14 +1126,14 @@ mod tests {
         if !cmd.exists() {
             return;
         }
-        let bat = std::env::temp_dir().join("DriverForgeInstTest_exit.cmd");
+        let bat = std::env::temp_dir().join(format!("DriverForgeInstTest_exit_{}.cmd", std::process::id()));
         std::fs::write(&bat, "@exit /b 3010\r\n").unwrap();
         let code = run_with_timeout(&bat, &[], Duration::from_secs(10)).unwrap();
         let _ = std::fs::remove_file(&bat);
         assert_eq!(code, 3010);
-        let slow = std::env::temp_dir().join("DriverForgeInstTest_slow.cmd");
+        let slow = std::env::temp_dir().join(format!("DriverForgeInstTest_slow_{}.cmd", std::process::id()));
         std::fs::write(&slow, "@ping -n 20 127.0.0.1 >nul\r\n").unwrap();
-        let r = run_with_timeout(&slow, &[], Duration::from_millis(500));
+        let r = run_with_timeout(&slow, &[], Duration::from_secs(1));
         let _ = std::fs::remove_file(&slow);
         assert!(r.unwrap_err().contains("timed out"));
     }
@@ -874,6 +1169,35 @@ mod tests {
     }
 
     #[test]
+    fn ads_and_device_names_rejected() {
+        assert!(!only_normal_components(Path::new("a/b:stream.txt")));
+        assert!(!only_normal_components(Path::new("CON.inf")));
+        assert!(!only_normal_components(Path::new("x/nul")));
+        assert!(!only_normal_components(Path::new("COM1.txt")));
+        assert!(only_normal_components(Path::new("a/b/COM10.inf")));
+        assert!(only_normal_components(Path::new("a/console.inf")));
+    }
+
+    #[test]
+    fn zip_rejects_rooted_and_prefixed_entries() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("DriverForgeInstTest_prefix_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for bad in ["C:evil.txt", "/abs.txt", "dir/../../up.txt", "./dot.txt"] {
+            let zp = dir.join("p.zip");
+            let mut w = zip::ZipWriter::new(std::fs::File::create(&zp).unwrap());
+            w.start_file(bad, zip::write::SimpleFileOptions::default()).unwrap();
+            w.write_all(b"x").unwrap();
+            w.finish().unwrap();
+            assert!(extract_zip(&zp, &dir.join("out")).is_err(), "accepted {bad}");
+        }
+        assert!(!only_normal_components(Path::new("")));
+        assert!(only_normal_components(Path::new("a/b.txt")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn protected_dir_created_once_and_refuses_existing() {
         let d = std::env::temp_dir().join(format!("DriverForgeInstTest_prot_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -903,5 +1227,90 @@ mod tests {
     #[test]
     fn admin_check_does_not_panic() {
         let _ = is_admin();
+    }
+
+    #[test]
+    #[ignore = "network"]
+    fn live_catalog_apo_resolve_download_verify() {
+        let mut found = None;
+        for key in [
+            crate::catalog::search_key(r"SWC\VEN_MSFT&AUDIO_EFFECTPACK_VOICECLARITY"),
+            "VEN_MSFT&AUDIO_EFFECTPACK_VOICECLARITY".to_string(),
+            "AudioProcessingObject 1.0.4.55794".to_string(),
+            "AudioProcessingObject".to_string(),
+        ] {
+            let html = crate::http::get_text(&crate::catalog::search_url(&key)).expect("search");
+            let entries = crate::catalog::parse_search(&html);
+            eprintln!("key {key}: {} entries, throttled={}; first: {:?}", entries.len(), crate::catalog::is_throttled(&html), entries.iter().take(3).map(|e| format!("{} {}", e.title, e.version)).collect::<Vec<_>>());
+            if let Some(e) = entries.into_iter().find(|e| e.version == "1.0.4.55794") {
+                found = Some(e);
+                break;
+            }
+        }
+        // 1.0.4.55794 is not published in the Catalog (only via Windows Update); prove the pipeline on the newest Catalog APO.
+        if found.is_none() {
+            let html = crate::http::get_text(&crate::catalog::search_url(&crate::catalog::search_key(r"SWC\VEN_MSFT&AUDIO_EFFECTPACK_VOICECLARITY"))).expect("search");
+            found = crate::catalog::parse_search(&html).into_iter().find(|e| e.version == "1.0.4.7057");
+        }
+        let e = found.expect("an APO package in catalog results");
+        eprintln!("resolved: {} {} id={}", e.title, e.version, e.update_id);
+        let (url, sha1) = crate::catalog::resolve_cab(&e.update_id).expect("dialog").expect("cab url");
+        let sha1 = sha1.expect("catalog published digest");
+        let dir = std::env::temp_dir().join("df-live-apo");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("apo.cab");
+        let n = crate::http::download(&url, &file, None).expect("download");
+        crate::sha1::verify_file_b64(&file, &sha1).expect("sha1");
+        let ex = dir.join("x");
+        let files = extract_archive(&file, &ex, Duration::from_secs(120)).expect("extract");
+        verify_catalogs(&ex).expect("authenticode cat");
+        eprintln!("downloaded {n} bytes {url}; sha1 ok; {files} files extracted; catalog signature ok");
+        if is_admin() {
+            let r = install_infs(&ex);
+            eprintln!("install_infs(admin) -> {r:?}");
+            assert!(r.is_ok(), "DiInstallDriverW on extracted package: {r:?}");
+        } else {
+            eprintln!("install_infs skipped: not elevated");
+        }
+    }
+
+    #[test]
+    fn install_infs_rejects_empty_dir() {
+        let d = std::env::temp_dir().join("df-empty-inf");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        assert!(install_infs(&d).unwrap_err().contains("no .inf"));
+    }
+
+    #[test]
+    fn failed_install_reports_rollback() {
+        let d = std::env::temp_dir().join("df-bad-inf");
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("bad.inf"), "this is not an inf").unwrap();
+        let e = install_infs(&d).unwrap_err();
+        assert!(e.contains("rolled back") || e.contains("rollback not possible"), "{e}");
+        assert!(e.contains("DiInstallDriver"), "{e}");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_restore_point_unattended() {
+        // Elevated, no prompts: creates a real system restore point (Windows may throttle to 1 per 24h -> Err is reported, not a hang).
+        let r = create_restore_point();
+        eprintln!("restore point result: {r:?}");
+    }
+}
+
+#[cfg(test)]
+mod stale_tests {
+    #[test]
+    fn work_root_name_matching() {
+        assert!(super::is_work_root_name("DriverForge-17252-1794312639963886900"));
+        assert!(!super::is_work_root_name("DriverForge"));
+        assert!(!super::is_work_root_name("DriverForge-abc-1"));
+        assert!(!super::is_work_root_name("DriverForge-1-2-3"));
+        assert!(!super::is_work_root_name("DriverForgeX-1-2"));
     }
 }

@@ -32,6 +32,7 @@ pub fn vc_latest_live() -> Option<String> {
     best
 }
 
+#[allow(dead_code)]
 pub fn build_vc(installed: Option<String>) -> Option<Candidate> {
     build_vc_latest(installed, VC_FLOOR)
 }
@@ -136,7 +137,9 @@ pub fn build_dotnet(channels: &[(String, String, bool)], installed: &[String]) -
     out
 }
 
-/// Extract WindowsDesktop.App versions from `dotnet --list-runtimes` output.
+/// Extract WindowsDesktop.App versions from `dotnet --list-runtimes` output. Not called at runtime
+/// (the probe was removed); kept as the offline parser that the provider fixtures exercise.
+#[allow(dead_code)]
 pub fn parse_list_runtimes(out: &str) -> Vec<String> {
     out.lines()
         .filter_map(|l| {
@@ -146,16 +149,18 @@ pub fn parse_list_runtimes(out: &str) -> Vec<String> {
         .collect()
 }
 
+/// Installed Microsoft.WindowsDesktop.App versions. Registry plus shared-framework folders only:
+/// no child process is spawned, so nothing can hang or be hijacked through PATH in an elevated run.
 #[cfg(windows)]
 fn dotnet_installed() -> Vec<String> {
     use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY};
     use winreg::RegKey;
-    let mut v: Vec<String> = RegKey::predef(HKEY_LOCAL_MACHINE)
+    let v: Vec<String> = RegKey::predef(HKEY_LOCAL_MACHINE)
         .open_subkey_with_flags(r"SOFTWARE\dotnet\Setup\InstalledVersions\x64\sharedfx\Microsoft.WindowsDesktop.App", KEY_READ | KEY_WOW64_64KEY)
         .map(|k| k.enum_values().flatten().map(|(n, _)| n).collect())
         .unwrap_or_default();
     // The registry is not always populated (e.g. after a bundle install): also scan the
-    // shared-framework folders and ask `dotnet --list-runtimes`.
+    // shared-framework folders.
     let mut roots: Vec<std::path::PathBuf> = Vec::new();
     for var in ["ProgramFiles", "DOTNET_ROOT"] {
         if let Ok(p) = std::env::var(var) {
@@ -164,24 +169,23 @@ fn dotnet_installed() -> Vec<String> {
         }
     }
     roots.push(std::path::PathBuf::from(r"C:\Program Files\dotnet"));
+    let mut folders: Vec<String> = Vec::new();
     for r in roots {
         if let Ok(rd) = std::fs::read_dir(r.join("shared").join("Microsoft.WindowsDesktop.App")) {
             for e in rd.flatten() {
                 if e.path().is_dir() {
-                    v.push(e.file_name().to_string_lossy().to_string());
+                    folders.push(e.file_name().to_string_lossy().to_string());
                 }
             }
         }
     }
-    let mut cmd = std::process::Command::new("dotnet");
-    cmd.arg("--list-runtimes");
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
-    }
-    if let Ok(o) = cmd.output() {
-        v.extend(parse_list_runtimes(&String::from_utf8_lossy(&o.stdout)));
-    }
+    merge_dotnet_versions(v, folders)
+}
+
+/// Pure merge of registry and folder version names: sorted, deduplicated, empty names dropped.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn merge_dotnet_versions(registry: Vec<String>, folders: Vec<String>) -> Vec<String> {
+    let mut v: Vec<String> = registry.into_iter().chain(folders).filter(|s| !s.trim().is_empty()).collect();
     v.sort();
     v.dedup();
     v
@@ -231,6 +235,7 @@ impl Provider for P {
         "runtimes"
     }
     fn check(&self, _devices: &[Device]) -> Result<Vec<Candidate>, String> {
+        crate::log::progress("  Runtimes: checking VC++/DirectX/.NET ...");
         if !gcc_present() {
             crate::provider::note_info(
                 "GCC (MinGW-w64) not found on PATH - install it manually (winlibs/MSYS2); no signed silent installer is available.".into(),
@@ -269,6 +274,7 @@ impl Provider for P {
         for e in errs {
             crate::provider::note_incomplete(format!("runtimes: {e}"));
         }
+        crate::log::progress(&format!("  Runtimes: finished, {} candidate(s)", out.len()));
         Ok(out)
     }
 }
@@ -290,6 +296,14 @@ mod tests {
             {"channel-version":"10.0","latest-runtime":"10.0.14","support-phase":"active","release-type":"lts"},
             {"channel-version":"8.0","latest-runtime":"8.0.33","support-phase":"maintenance","release-type":"lts"},
             {"channel-version":"6.0","latest-runtime":"6.0.36","support-phase":"eol","release-type":"lts"}]})
+    }
+    #[test]
+    fn dotnet_merge_dedupes_and_sorts() {
+        let m = merge_dotnet_versions(
+            vec!["10.0.15".into(), "8.0.10".into()],
+            vec!["10.0.15".into(), "".into(), " ".into(), "10.0.2".into()],
+        );
+        assert_eq!(m, vec!["10.0.15".to_string(), "10.0.2".to_string(), "8.0.10".to_string()]);
     }
     #[test]
     fn list_runtimes_parsed() {

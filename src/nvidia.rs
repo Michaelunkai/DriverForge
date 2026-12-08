@@ -95,12 +95,18 @@ fn norm(s: &str) -> String {
 }
 
 /// Pick the product whose normalised name equals the GPU name.
+/// Laptop GPUs only match laptop products and desktop GPUs only desktop products
+/// (both share the same normalised name, e.g. "RTX 5080").
 pub fn match_product(gpu_name: &str, products: &[(String, u32)]) -> Option<u32> {
     let g = norm(gpu_name);
     if g.is_empty() {
         return None;
     }
-    products.iter().find(|(n, _)| norm(n) == g).map(|(_, v)| *v)
+    let laptop = gpu_name.to_ascii_lowercase().contains("laptop");
+    products
+        .iter()
+        .find(|(n, _)| norm(n) == g && n.to_ascii_lowercase().contains("laptop") == laptop)
+        .map(|(_, v)| *v)
 }
 
 /// Order series so the most likely one for the GPU name is tried first.
@@ -157,52 +163,94 @@ pub fn check_with(
     studio: bool,
     always: bool,
 ) -> Result<Vec<Candidate>, String> {
-    let mut out = Vec::new();
+    let mut out: Vec<Candidate> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     let mut series_cache: Option<Vec<(String, u32)>> = None;
     for d in devices.iter().filter(|d| is_nvidia_gpu(d)) {
-        let installed = d.driver_version.as_deref().and_then(nvidia_version_from_windows);
-        if series_cache.is_none() {
-            series_cache = Some(parse_lookup_xml(&fetch(&format!("{LOOKUP}?TypeID=2&ParentID=1"))?));
-        }
-        let series = rank_series(&d.name, series_cache.as_ref().unwrap());
-        let mut found = None;
-        for (_, sid) in &series {
-            let prods = parse_lookup_xml(&fetch(&format!("{LOOKUP}?TypeID=3&ParentID={sid}"))?);
-            if let Some(pid) = match_product(&d.name, &prods) {
-                found = Some((*sid, pid));
-                break;
+        match device_candidate(d, fetch, studio, always, &mut series_cache) {
+            Ok(Some(c)) => {
+                if !out.iter().any(|x| x.url == c.url) {
+                    out.push(c);
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                crate::log::warn(&format!("nvidia: {}: {e}", d.name));
+                crate::provider::note_incomplete(format!("NVIDIA {}: {e}", d.name));
+                errors.push(e);
             }
         }
-        let (psid, pfid) = found.ok_or_else(|| format!("nvidia: no product match for '{}'", d.name))?;
-        let url = format!(
-            "{AJAX}?func=DriverManualLookup&psid={psid}&pfid={pfid}&osID={OS_ID}&languageCode=1033&beta=0&isWHQL=1&dltype=-1&dch=1&upCRD={}&qnf=0&ctk=0&sort1=1&numberOfResults=1",
-            if studio { 1 } else { 0 }
-        );
-        let dl = parse_driver_json(&fetch(&url)?)?.ok_or("nvidia: no driver returned")?;
-        crate::log::info(&format!("nvidia: {} installed={:?} latest={}", d.name, installed, dl.version));
-        if dl.is_beta {
-            continue;
-        }
-        let outdated = match &installed {
-            None => true,
-            Some(i) => newer(&dl.version, i),
-        };
-        if (outdated || always) && !out.iter().any(|c: &Candidate| c.url == dl.url) {
-            out.push(Candidate {
-                vendor: "NVIDIA".into(),
-                component: format!("{} driver", d.name),
-                installed,
-                latest: dl.version,
-                url: dl.url,
-                sha256: None,
-                size_bytes: dl.size_bytes,
-                kind: InstallKind::ExeSilent,
-                silent_args: ["-s", "-noreboot", "-noeula"].iter().map(|s| s.to_string()).collect(),
-                needs_reboot_hint: false,
-            });
-        }
+    }
+    if out.is_empty() && !errors.is_empty() {
+        return Err(errors.join("; "));
     }
     Ok(out)
+}
+
+/// One GPU: Ok(None) when current, beta-only, or installed version unknown.
+fn device_candidate(
+    d: &Device,
+    fetch: &dyn Fn(&str) -> Result<String, String>,
+    studio: bool,
+    always: bool,
+    series_cache: &mut Option<Vec<(String, u32)>>,
+) -> Result<Option<Candidate>, String> {
+    let installed = d.driver_version.as_deref().and_then(nvidia_version_from_windows);
+    let started = std::time::Instant::now();
+    crate::log::progress(&format!("  NVIDIA driver: checking {} ...", d.name));
+    if series_cache.is_none() {
+        *series_cache = Some(parse_lookup_xml(&fetch(&format!("{LOOKUP}?TypeID=2&ParentID=1"))?));
+    }
+    let series = rank_series(&d.name, series_cache.as_ref().unwrap());
+    let mut found = None;
+    for (_, sid) in &series {
+        let prods = parse_lookup_xml(&fetch(&format!("{LOOKUP}?TypeID=3&ParentID={sid}"))?);
+        if let Some(pid) = match_product(&d.name, &prods) {
+            found = Some((*sid, pid));
+            break;
+        }
+    }
+    let (psid, pfid) = found.ok_or_else(|| format!("nvidia: no product match for '{}'", d.name))?;
+    let url = format!(
+        "{AJAX}?func=DriverManualLookup&psid={psid}&pfid={pfid}&osID={OS_ID}&languageCode=1033&beta=0&isWHQL=1&dltype=-1&dch=1&upCRD={}&qnf=0&ctk=0&sort1=1&numberOfResults=1",
+        if studio { 1 } else { 0 }
+    );
+    let dl = parse_driver_json(&fetch(&url)?)?.ok_or("nvidia: no driver returned")?;
+    crate::log::info(&format!("nvidia: {} installed={:?} latest={}", d.name, installed, dl.version));
+    crate::log::progress(&format!(
+        "  NVIDIA driver: {} installed {} -> latest {} ({:.1}s)",
+        d.name,
+        installed.as_deref().unwrap_or("none"),
+        dl.version,
+        started.elapsed().as_secs_f32()
+    ));
+    crate::provider::note_app("NVIDIA Graphics Driver", installed.as_deref(), Some(&dl.version));
+    crate::provider::note_app("NVIDIA HD Audio + PhysX (same driver package)", installed.as_deref(), Some(&dl.version));
+    if dl.is_beta {
+        return Ok(None);
+    }
+    // No driver at all -> install. A driver whose version cannot be parsed is
+    // reported as unknown and is not re-offered (avoids a reinstall loop).
+    let outdated = match (&d.driver_version, &installed) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(_), Some(i)) => newer(&dl.version, i),
+    };
+    if !outdated && !always {
+        return Ok(None);
+    }
+    Ok(Some(Candidate {
+        vendor: "NVIDIA".into(),
+        component: format!("{} driver", d.name),
+        installed,
+        latest: dl.version,
+        url: dl.url,
+        sha256: None,
+        size_bytes: dl.size_bytes,
+        kind: InstallKind::ExeSilent,
+        silent_args: ["-s", "-noreboot", "-noeula"].iter().map(|s| s.to_string()).collect(),
+        needs_reboot_hint: false,
+    }))
 }
 
 impl Provider for P {
@@ -306,6 +354,71 @@ mod tests {
         let m = check_with(&[gpu("NVIDIA GeForce RTX 5080", None)], &fetch, false, false).unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].installed, None);
+    }
+
+    #[test]
+    fn laptop_gpu_does_not_match_desktop_product() {
+        let p = parse_lookup_xml(
+            r#"<LookupValues><LookupValue><Name>NVIDIA GeForce RTX 5080</Name><Value>1065</Value></LookupValue><LookupValue><Name>NVIDIA GeForce RTX 5080 Laptop GPU</Name><Value>1100</Value></LookupValue></LookupValues>"#,
+        );
+        assert_eq!(match_product("NVIDIA GeForce RTX 5080 Laptop GPU", &p), Some(1100));
+        assert_eq!(match_product("NVIDIA GeForce RTX 5080", &p), Some(1065));
+        let desktop_only = parse_lookup_xml(r#"<LookupValues><LookupValue><Name>NVIDIA GeForce RTX 5080</Name><Value>1065</Value></LookupValue></LookupValues>"#);
+        assert_eq!(match_product("NVIDIA GeForce RTX 5080 Laptop GPU", &desktop_only), None);
+    }
+
+    #[test]
+    fn offline_fetch_error_propagates_without_panic() {
+        let offline = |_: &str| -> Result<String, String> { Err("dns failure".into()) };
+        let r = check_with(&[gpu("NVIDIA GeForce RTX 5080", Some("32.0.15.6094"))], &offline, false, false);
+        assert_eq!(r.unwrap_err(), "dns failure");
+        assert!(check_with(&[], &offline, false, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn malformed_or_empty_response_is_reported() {
+        assert!(parse_driver_json("").is_err());
+        assert_eq!(parse_driver_json(r#"{"IDS":[{"downloadInfo":{"Version":"","DownloadURL":"x"}}]}"#).unwrap(), None);
+        let no_match = |u: &str| -> Result<String, String> {
+            if u.contains("TypeID=2") {
+                Ok(SERIES_XML.into())
+            } else {
+                Ok("<LookupValues></LookupValues>".into())
+            }
+        };
+        let err = check_with(&[gpu("NVIDIA GeForce RTX 5080", None)], &no_match, false, false).unwrap_err();
+        assert!(err.contains("no product match"), "{err}");
+    }
+
+    #[test]
+    fn beta_entry_is_skipped() {
+        let beta = |u: &str| -> Result<String, String> {
+            if u.contains("pfid=1065") {
+                Ok(LOOKUP_JSON.replace("\"IsBeta\" : \"0\"", "\"IsBeta\" : \"1\""))
+            } else {
+                fetch(u)
+            }
+        };
+        assert!(check_with(&[gpu("NVIDIA GeForce RTX 5080", None)], &beta, false, false).unwrap().is_empty());
+    }
+
+    #[test]
+    fn one_unmatched_gpu_does_not_abort_others() {
+        let r = check_with(
+            &[gpu("NVIDIA GeForce RTX 9999", None), gpu("NVIDIA GeForce RTX 5080", None)],
+            &fetch,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].component, "NVIDIA GeForce RTX 5080 driver");
+    }
+
+    #[test]
+    fn unparseable_installed_version_is_not_reoffered() {
+        let r = check_with(&[gpu("NVIDIA GeForce RTX 5080", Some("garbage"))], &fetch, false, false).unwrap();
+        assert!(r.is_empty());
     }
 
     #[test]

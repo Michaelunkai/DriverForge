@@ -10,14 +10,12 @@ const MAX_REDIRECTS: u32 = 8;
 const MAX_TEXT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Scheme policy. Production: https only. Tests may allow plain http to loopback mocks.
-fn scheme_ok(url: &str) -> Result<(), String> {
+pub(crate) fn scheme_ok(url: &str) -> Result<(), String> {
     let l = url.trim().to_ascii_lowercase();
-    // Test switch: plain http to the loopback mock (127.0.0.1 only) when
-    // DRIVERFORGE_ALLOW_LOOPBACK=1 (or in this crate's own unit tests).
-    #[cfg(any(test, debug_assertions))]
-    if is_loopback_mock(&l)
-        && (cfg!(test) || std::env::var("DRIVERFORGE_ALLOW_LOOPBACK").map(|v| v == "1").unwrap_or(false))
-    {
+    // Test-only: plain http to the loopback mock (127.0.0.1 only). Compiled only under cfg(test),
+    // so no env var or debug binary can enable it.
+    #[cfg(test)]
+    if is_loopback_mock(&l) {
         return Ok(());
     }
     if !l.starts_with("https://") {
@@ -26,8 +24,8 @@ fn scheme_ok(url: &str) -> Result<(), String> {
     allowed_host(&l).map_err(|h| format!("refusing host not in allowlist: {}", h))
 }
 
-/// Strictly `http://127.0.0.1:<digits>` followed by end, `/`, `?` or `#`. Compiled out of release builds.
-#[cfg(any(test, debug_assertions))]
+/// Strictly `http://127.0.0.1:<digits>` followed by end, `/`, `?` or `#`. Compiled only under cfg(test).
+#[cfg(test)]
 fn is_loopback_mock(lower: &str) -> bool {
     match lower.strip_prefix("http://127.0.0.1:") {
         Some(r) => {
@@ -43,10 +41,15 @@ const ALLOWED_HOSTS: &[&str] = &[
     "drivers.amd.com", "www.amd.com", "amd.com", "gfwsl.geforce.com", "www.nvidia.com",
     "us.download.nvidia.com", "international.download.nvidia.com", "download.nvidia.com",
     "download.windowsupdate.com", "catalog.update.microsoft.com", "aka.ms",
+    "download.gigabyte.com", "mb.download.gigabyte.com", "dlcdnets.gigabyte.com", "www.gigabyte.com", "flashmyboard.com",
+    "www.intel.com", "support.logi.com", "www.razer.com", "www.corsair.com", "steelseries.com", "support.8bitdo.com",
 ];
-const ALLOWED_SUFFIXES: &[&str] = &[".delivery.mp.microsoft.com", ".microsoft.com", ".download.windowsupdate.com"];
+const ALLOWED_SUFFIXES: &[&str] = &[".download.gigabyte.com", ".delivery.mp.microsoft.com", ".microsoft.com", ".download.windowsupdate.com"];
 /// Hard cap on a single download (4 GiB).
 const MAX_DOWNLOAD_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// True when the URL's host passes the download allowlist.
+pub fn host_ok(url: &str) -> bool { allowed_host(&url.to_ascii_lowercase()).is_ok() }
 
 /// `lower` must be a lowercase https URL. Err(host) if the host is not allowed.
 fn allowed_host(lower: &str) -> Result<(), String> {
@@ -107,9 +110,20 @@ fn proxy_from_env() -> Option<String> {
     None
 }
 
+/// Alternate UA tried once when a server answers 403 to the default one.
+pub const ALT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:132.0) Gecko/20100101 Firefox/132.0";
+/// Count of 403 -> alternate-UA retries (observable in tests).
+pub static ALT_UA_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Count of backoff sleeps taken by with_retries (observable in tests).
+pub static BACKOFF_RETRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 fn agent() -> ureq::Agent {
+    agent_ua(USER_AGENT)
+}
+
+fn agent_ua(ua: &str) -> ureq::Agent {
     let mut b = ureq::AgentBuilder::new()
-        .user_agent(USER_AGENT)
+        .user_agent(ua)
         .redirects(0)
         .timeout_connect(Duration::from_secs(20))
         .timeout_read(Duration::from_secs(60))
@@ -122,13 +136,44 @@ fn agent() -> ureq::Agent {
     b.build()
 }
 
+/// Origin ("https://host/") of an https URL, used as the browser-style Referer.
+fn origin_of(url: &str) -> String {
+    let l = url.trim();
+    let scheme_end = l.find("://").map(|i| i + 3).unwrap_or(0);
+    let host_end = l[scheme_end..].find('/').map(|i| i + scheme_end).unwrap_or(l.len());
+    format!("{}/", &l[..host_end])
+}
+
 /// GET with manual redirect following; every hop must be https.
 fn request(url: &str, range_from: u64) -> Result<ureq::Response, String> {
-    let ag = agent();
+    request_as(url, range_from, false)
+}
+
+/// Like `request`; `browser` adds the browser-style Accept/Referer headers.
+fn request_as(url: &str, range_from: u64, browser: bool) -> Result<ureq::Response, String> {
+    match request_ua(url, range_from, browser, USER_AGENT) {
+        Err(e) if e.contains("HTTP 403") => {
+            ALT_UA_RETRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            request_ua(url, range_from, browser, ALT_USER_AGENT)
+        }
+        r => r,
+    }
+}
+
+fn request_ua(url: &str, range_from: u64, browser: bool, ua: &str) -> Result<ureq::Response, String> {
+    let ag = agent_ua(ua);
     let mut cur = url.trim().to_string();
     for _ in 0..=MAX_REDIRECTS {
         scheme_ok(&cur)?;
-        let mut req = ag.get(&cur).set("Accept", "*/*").set("Accept-Language", "en-US,en;q=0.9");
+        let accept = if browser {
+            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+        } else {
+            "*/*"
+        };
+        let mut req = ag.get(&cur).set("Accept", accept).set("Accept-Language", "en-US,en;q=0.9");
+        if browser {
+            req = req.set("Referer", &origin_of(&cur));
+        }
         if cur.to_ascii_lowercase().starts_with("https://drivers.amd.com/") {
             // AMD's CDN refuses downloads (302 to an error page) unless the request carries an amd.com referer.
             req = req.set("Referer", "https://www.amd.com/");
@@ -157,7 +202,11 @@ fn join_url(base: &str, loc: &str) -> String {
     if loc.contains("://") {
         return loc.to_string();
     }
-    let scheme_end = base.find("://").map(|i| i + 3).unwrap_or(0);
+    // Non-absolute base cannot be resolved; return the location unchanged so scheme_ok rejects it.
+    let scheme_end = match base.find("://") {
+        Some(i) => i + 3,
+        None => return loc.to_string(),
+    };
     if loc.starts_with("//") {
         return format!("{}{}", &base[..scheme_end - 2], loc);
     }
@@ -190,6 +239,7 @@ fn with_retries<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String
                 }
                 last = e;
                 if a + 1 < RETRIES {
+                    BACKOFF_RETRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     backoff(a);
                 }
             }
@@ -198,17 +248,48 @@ fn with_retries<T>(mut f: impl FnMut() -> Result<T, String>) -> Result<T, String
     Err(format!("{} (after {} attempts)", last, RETRIES))
 }
 
+/// Reads a whole text body. A body at or over MAX_TEXT_BYTES is an error, never a silent prefix.
+fn read_body_text(resp: ureq::Response) -> Result<String, String> {
+    let mut buf = Vec::new();
+    resp.into_reader()
+        .take(MAX_TEXT_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("read failed: {}", e))?;
+    if buf.len() as u64 > MAX_TEXT_BYTES {
+        return Err(format!("response larger than {} bytes", MAX_TEXT_BYTES));
+    }
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
 pub fn get_text(url: &str) -> Result<String, String> {
     scheme_ok(url)?;
-    with_retries(|| {
-        let resp = request(url, 0)?;
-        let mut buf = Vec::new();
-        resp.into_reader()
-            .take(MAX_TEXT_BYTES)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("read failed: {}", e))?;
-        Ok(String::from_utf8_lossy(&buf).into_owned())
-    })
+    with_retries(|| read_body_text(request(url, 0)?))
+}
+
+/// GET a text page with browser-grade headers (UA, Accept, Accept-Language, Referer = origin).
+/// For hosts that answer 403 to plain clients. https only, allowlisted hosts, 3 retries.
+pub fn get_text_browser(url: &str) -> Result<String, String> {
+    scheme_ok(url)?;
+    with_retries(|| read_body_text(request_as(url, 0, true)?))
+}
+
+/// HEAD probe without following redirects. Returns (status, Content-Length, all response headers).
+/// Non-2xx/3xx statuses are returned as Ok, not Err. Transport failures are Err. Single try.
+pub fn head(url: &str) -> Result<(u16, Option<u64>, Vec<(String, String)>), String> {
+    scheme_ok(url)?;
+    let resp = match agent().head(url).set("Accept", "*/*").set("Accept-Language", "en-US,en;q=0.9").call() {
+        Ok(r) => r,
+        Err(ureq::Error::Status(_, r)) => r,
+        Err(e) => return Err(format!("request failed for {}: {}", url, e)),
+    };
+    let status = resp.status();
+    let len = resp.header("Content-Length").and_then(|s| s.trim().parse::<u64>().ok());
+    let headers = resp
+        .headers_names()
+        .into_iter()
+        .filter_map(|n| resp.header(&n).map(|v| (n.clone(), v.to_string())))
+        .collect();
+    Ok((status, len, headers))
 }
 
 /// POST application/x-www-form-urlencoded (https only, 3 retries, no redirects followed).
@@ -220,12 +301,7 @@ pub fn post_form(url: &str, fields: &[(&str, &str)]) -> Result<String, String> {
             Err(ureq::Error::Status(c, _)) => return Err(format!("HTTP {} for {}", c, url)),
             Err(e) => return Err(format!("request failed for {}: {}", url, e)),
         };
-        let mut buf = Vec::new();
-        resp.into_reader()
-            .take(MAX_TEXT_BYTES)
-            .read_to_end(&mut buf)
-            .map_err(|e| format!("read failed: {}", e))?;
-        Ok(String::from_utf8_lossy(&buf).into_owned())
+        read_body_text(resp)
     })
 }
 
@@ -235,17 +311,78 @@ pub fn get_json(url: &str) -> Result<serde_json::Value, String> {
         .map_err(|e| format!("invalid JSON from {}: {}", url, e))
 }
 
+/// Progress callback: (bytes_done, total_if_known, seconds_since_start). Called at most every 500 ms and at the end.
+pub type Progress<'a> = &'a dyn Fn(u64, Option<u64>, f64);
+
+/// "m:ss" or "h:mm:ss".
+pub fn fmt_eta(secs: u64) -> String {
+    if secs >= 3600 {
+        format!("{}:{:02}:{:02}", secs / 3600, (secs / 60) % 60, secs % 60)
+    } else {
+        format!("{}:{:02}", secs / 60, secs % 60)
+    }
+}
+
+/// Download progress line: "label: 120.3 / 861.3 MB (14%)  12.4 MB/s  ETA 0:58".
+/// `total` None when the server gave no length; then no percent or ETA.
+pub fn download_line(label: &str, done: u64, total: Option<u64>, elapsed_secs: f64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let speed = if elapsed_secs > 0.0 { done as f64 / elapsed_secs } else { 0.0 };
+    let done_mb = done as f64 / MB;
+    match total.filter(|t| *t > 0) {
+        Some(t) => {
+            let pct = (done as f64 / t as f64 * 100.0).min(100.0);
+            let eta = if speed > 0.0 && t > done {
+                fmt_eta(((t - done) as f64 / speed) as u64)
+            } else {
+                "--:--".into()
+            };
+            format!(
+                "{label}: {done_mb:.1} / {:.1} MB ({pct:.0}%)  {:.1} MB/s  ETA {eta}",
+                t as f64 / MB,
+                speed / MB
+            )
+        }
+        None => format!("{label}: {done_mb:.1} MB  {:.1} MB/s", speed / MB),
+    }
+}
+
+/// Console progress line for downloads: MB done / total, %, speed, ETA. Silent under cfg(test).
+/// One formatter for all downloads: the text comes from `download_line` above.
+pub fn console_progress(done: u64, total: Option<u64>, secs: f64) {
+    if cfg!(test) {
+        return;
+    }
+    eprintln!("  {}", download_line("download", done, total, secs));
+}
+
 pub fn download(url: &str, dest: &Path, expect_sha256: Option<&str>) -> Result<u64, String> {
+    download_inner(url, dest, expect_sha256, MAX_DOWNLOAD_BYTES, &console_progress)
+}
+
+/// `download` with a caller-supplied progress callback (e.g. the shared console/log helper).
+pub fn download_with_progress(url: &str, dest: &Path, expect_sha256: Option<&str>, progress: Progress) -> Result<u64, String> {
+    download_inner(url, dest, expect_sha256, MAX_DOWNLOAD_BYTES, progress)
+}
+
+/// `download` with an explicit size cap in bytes (production uses MAX_DOWNLOAD_BYTES).
+#[allow(dead_code)]
+pub(crate) fn download_capped(url: &str, dest: &Path, expect_sha256: Option<&str>, cap: u64) -> Result<u64, String> {
+    download_inner(url, dest, expect_sha256, cap, &|_, _, _| {})
+}
+
+fn download_inner(url: &str, dest: &Path, expect_sha256: Option<&str>, cap: u64, progress: Progress) -> Result<u64, String> {
     scheme_ok(url)?;
     if let Some(p) = dest.parent() {
         if !p.as_os_str().is_empty() {
             fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {}", p.display(), e))?;
         }
     }
-    let mut part: PathBuf = dest.as_os_str().to_owned().into();
-    let mut s = part.into_os_string();
-    s.push(".part");
-    part = PathBuf::from(s);
+    // Partial file is keyed by the URL so a resume never splices bytes from a different source.
+    let tag = &sha256_hex(url.trim().as_bytes())[..16];
+    let mut s = dest.as_os_str().to_owned();
+    s.push(format!(".{}.part", tag));
+    let part = PathBuf::from(s);
     let expect = expect_sha256.map(|s| s.trim().to_ascii_lowercase());
     if let Some(e) = &expect {
         if e.len() != 64 || !e.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -253,7 +390,7 @@ pub fn download(url: &str, dest: &Path, expect_sha256: Option<&str>) -> Result<u
         }
     }
     let mut verify_failed = false;
-    let res = with_retries(|| fetch_part(url, &part));
+    let res = with_retries(|| fetch_part(url, &part, cap, progress));
     res?;
     let actual = sha256_file(&part)?;
     if let Some(e) = &expect {
@@ -265,7 +402,8 @@ pub fn download(url: &str, dest: &Path, expect_sha256: Option<&str>) -> Result<u
         let _ = fs::remove_file(&part);
         return Err(format!("sha256 mismatch: expected {}, got {}", expect.unwrap(), actual));
     }
-    let _ = fs::remove_file(dest);
+    // std::fs::rename replaces an existing destination (MoveFileExW REPLACE_EXISTING on Windows),
+    // so the old file is never removed before the new one is in place.
     fs::rename(&part, dest).map_err(|e| format!("rename failed: {}", e))?;
     let n = fs::metadata(dest).map(|m| m.len()).map_err(|e| e.to_string())?;
     eprintln!("\r  downloaded {} ({} bytes, sha256 {})", dest.display(), n, actual);
@@ -273,7 +411,7 @@ pub fn download(url: &str, dest: &Path, expect_sha256: Option<&str>) -> Result<u
 }
 
 /// Fetch into `part`, resuming if it exists. Complete when stream ends (or 416 on full file).
-fn fetch_part(url: &str, part: &Path) -> Result<(), String> {
+fn fetch_part(url: &str, part: &Path, cap: u64, progress: Progress) -> Result<(), String> {
     let have = fs::metadata(part).map(|m| m.len()).unwrap_or(0);
     let resp = request(url, have)?;
     let status = resp.status();
@@ -291,6 +429,10 @@ fn fetch_part(url: &str, part: &Path) -> Result<(), String> {
     } else {
         resp.header("Content-Length").and_then(|v| v.parse::<u64>().ok())
     };
+    if total.map_or(false, |t| t > cap) {
+        let _ = fs::remove_file(part);
+        return Err(format!("refusing download larger than {} bytes", cap));
+    }
     let mut f = OpenOptions::new()
         .create(true)
         .write(true)
@@ -300,23 +442,23 @@ fn fetch_part(url: &str, part: &Path) -> Result<(), String> {
         .map_err(|e| format!("cannot open {}: {}", part.display(), e))?;
     let mut r = resp.into_reader();
     let mut buf = vec![0u8; 64 * 1024];
-    let mut last_print = std::time::Instant::now();
+    let started = std::time::Instant::now();
+    let mut last_print = started;
     loop {
         let n = r.read(&mut buf).map_err(|e| format!("download interrupted: {}", e))?;
         if n == 0 {
             break;
         }
+        if start + n as u64 > cap {
+            drop(f);
+            let _ = fs::remove_file(part);
+            return Err(format!("refusing download larger than {} bytes", cap));
+        }
         f.write_all(&buf[..n]).map_err(|e| format!("write failed: {}", e))?;
         start += n as u64;
-        if start > MAX_DOWNLOAD_BYTES {
-            return Err("refusing download larger than 4 GiB".to_string());
-        }
-        if last_print.elapsed() > Duration::from_millis(500) && !cfg!(test) {
+        if last_print.elapsed() >= Duration::from_millis(500) {
             last_print = std::time::Instant::now();
-            match total {
-                Some(t) if t > 0 => eprint!("\r  {:>5.1}%  {} / {} KB", start as f64 * 100.0 / t as f64, start / 1024, t / 1024),
-                _ => eprint!("\r  {} KB", start / 1024),
-            }
+            progress(start, total, started.elapsed().as_secs_f64());
         }
     }
     f.flush().map_err(|e| e.to_string())?;
@@ -325,6 +467,7 @@ fn fetch_part(url: &str, part: &Path) -> Result<(), String> {
             return Err(format!("download truncated: {} of {} bytes", start, t));
         }
     }
+    progress(start, total, started.elapsed().as_secs_f64());
     Ok(())
 }
 
@@ -423,6 +566,7 @@ impl Sha256 {
     }
 }
 
+#[allow(dead_code)]
 pub fn sha256_hex(data: &[u8]) -> String {
     let mut h = Sha256::new();
     h.update(data);
@@ -498,6 +642,7 @@ mod tests {
         assert_eq!(join_url("https://a.com/x/y", "z"), "https://a.com/x/z");
         assert_eq!(join_url("https://a.com", "z"), "https://a.com/z");
         assert_eq!(join_url("https://a.com/x", "http://b.com/q"), "http://b.com/q");
+        assert_eq!(join_url("no-scheme/x", "//b.com/q"), "//b.com/q");
     }
 
     /// Minimal mock: serves `body` with Range support; fails the first `fail` connections mid-way.
@@ -555,6 +700,20 @@ mod tests {
     }
 
     #[test]
+    fn download_over_cap_refused_and_part_removed() {
+        let body = vec![7u8; 4096];
+        let url = mock(body, 0, false);
+        let dir = std::env::temp_dir().join("df_http_cap");
+        let _ = fs::remove_dir_all(&dir);
+        let dest = dir.join("big.bin");
+        let e = download_capped(&url, &dest, None, 1024).unwrap_err();
+        assert!(e.starts_with("refusing"), "{}", e);
+        assert!(!dest.exists());
+        let part_left = fs::read_dir(&dir).unwrap().filter_map(|x| x.ok()).any(|x| x.file_name().to_string_lossy().ends_with(".part"));
+        assert!(!part_left);
+    }
+
+    #[test]
     fn download_bad_hash() {
         let url = mock(b"hello".to_vec(), 0, false);
         let dest = std::env::temp_dir().join("df_http_t2").join("h.bin");
@@ -574,6 +733,132 @@ mod tests {
     fn mock_get_json() {
         let url = mock(br#"{"Success":"1"}"#.to_vec(), 0, false);
         assert_eq!(get_json(&url).unwrap()["Success"], "1");
+    }
+
+    #[test]
+    fn download_line_shows_mb_percent_speed_eta() {
+        let mb = 1024 * 1024u64;
+        let s = download_line("GCC", 100 * mb, Some(400 * mb), 10.0);
+        assert!(s.contains("100.0 / 400.0 MB (25%)"), "{s}");
+        assert!(s.contains("10.0 MB/s"), "{s}");
+        assert!(s.contains("ETA 0:30"), "{s}");
+        let unknown = download_line("GCC", 5 * mb, None, 1.0);
+        assert!(unknown.contains("5.0 MB") && !unknown.contains("ETA"), "{unknown}");
+        // zero elapsed time must not divide by zero
+        assert!(download_line("GCC", 0, Some(mb), 0.0).contains("ETA --:--"));
+    }
+
+    #[test]
+    fn eta_formats() {
+        assert_eq!(fmt_eta(58), "0:58");
+        assert_eq!(fmt_eta(3725), "1:02:05");
+    }
+
+    /// One-shot mock: records the request head (lowercased) and answers with `reply` (raw HTTP bytes).
+    fn capture(reply: &'static str) -> (String, std::sync::mpsc::Receiver<String>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for s in l.incoming().take(4) {
+                let mut s = match s { Ok(s) => s, Err(_) => break };
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut req = String::new();
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+                    req.push_str(&line);
+                }
+                let _ = tx.send(req.to_ascii_lowercase());
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        (format!("http://127.0.0.1:{}/page", port), rx)
+    }
+
+    #[test]
+    fn retry_counter_403_alt_ua_once_then_ok() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut n = 0;
+            for s in l.incoming().take(2) {
+                let mut s = s.unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut req = String::new();
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" { break; }
+                    req.push_str(&line);
+                }
+                let _ = tx.send(req.to_ascii_lowercase());
+                let reply = if n == 0 { "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n" } else { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" };
+                n += 1;
+                let _ = s.write_all(reply.as_bytes());
+            }
+        });
+        let before = ALT_UA_RETRIES.load(SeqCst);
+        assert_eq!(get_text(&format!("http://127.0.0.1:{}/x", port)).unwrap(), "ok");
+        assert_eq!(ALT_UA_RETRIES.load(SeqCst) - before, 1);
+        assert!(rx.recv().unwrap().contains("chrome/130"));
+        assert!(rx.recv().unwrap().contains("firefox/132"));
+    }
+
+    #[test]
+    fn retry_counter_transient_failure_backs_off() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let before = BACKOFF_RETRIES.load(SeqCst);
+        let mut calls = 0;
+        let r: Result<u8, String> = with_retries(|| { calls += 1; if calls < 3 { Err("HTTP 503".into()) } else { Ok(1) } });
+        assert_eq!(r.unwrap(), 1);
+        assert_eq!(calls, 3);
+        assert!(BACKOFF_RETRIES.load(SeqCst) - before >= 2);
+    }
+
+    #[test]
+    fn origin_referer() {
+        assert_eq!(origin_of("https://download.gigabyte.com/a/b.exe?x=1"), "https://download.gigabyte.com/");
+        assert_eq!(origin_of("https://drivers.amd.com"), "https://drivers.amd.com/");
+    }
+
+    #[test]
+    fn browser_get_sends_browser_headers() {
+        let (url, rx) = capture("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        assert_eq!(get_text_browser(&url).unwrap(), "ok");
+        let req = rx.recv().unwrap();
+        assert!(req.contains("user-agent: mozilla/5.0 (windows nt 10.0; win64; x64)"), "{}", req);
+        assert!(req.contains("accept: text/html,application/xhtml+xml"), "{}", req);
+        assert!(req.contains("accept-language: en-us,en;q=0.9"), "{}", req);
+        assert!(req.contains("referer: http://127.0.0.1:"), "{}", req);
+    }
+
+    #[test]
+    fn plain_get_has_no_referer() {
+        let (url, rx) = capture("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+        assert_eq!(get_text(&url).unwrap(), "ok");
+        assert!(!rx.recv().unwrap().contains("referer:"));
+    }
+
+    #[test]
+    fn head_reports_status_length_headers() {
+        let (url, rx) = capture("HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nETag: \"abc\"\r\n\r\n");
+        let (st, len, hs) = head(&url).unwrap();
+        assert_eq!(st, 200);
+        assert_eq!(len, Some(1234));
+        assert!(hs.iter().any(|(k, v)| k.eq_ignore_ascii_case("etag") && v == "\"abc\""), "{:?}", hs);
+        assert!(rx.recv().unwrap().starts_with("head /page "));
+    }
+
+    #[test]
+    fn head_returns_404_as_ok_and_rejects_http_host() {
+        let (url, _rx) = capture("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
+        let (st, len, _) = head(&url).unwrap();
+        assert_eq!(st, 404);
+        assert_eq!(len, Some(0));
+        assert!(head("http://example.com/x").unwrap_err().contains("non-https"));
+        assert!(head("https://evil.example.com/x").unwrap_err().contains("allowlist"));
     }
 
     #[test]
