@@ -22,6 +22,8 @@ pub struct ClassCoverage {
     pub checked: usize,
     pub updates: usize,
     pub not_checked: usize,
+    /// Of the not-checked ones: virtual entries of Windows and apps, which have no driver to update.
+    pub no_driver: usize,
     /// Distinct reasons the not-checked devices were not checked (first-seen order).
     pub not_checked_reasons: Vec<String>,
     /// Distinct sources that checked devices in this group.
@@ -113,10 +115,10 @@ fn device_verdict(
                 )
             }
         }
-        catalog::Route::UncoveredClass => (
+        catalog::Route::BundledWithAudio => (
             false,
             "",
-            "class not covered by the Catalog sweep (checked only if the driver is missing or has a problem code)".into(),
+            "audio effect component, updated together with the audio driver".into(),
         ),
         catalog::Route::NoHwid => (
             false,
@@ -193,6 +195,7 @@ pub fn coverage(
             checked,
             updates: updates_per_group.get(g).copied().unwrap_or(0),
             not_checked: devs.len() - checked,
+            no_driver: devs.iter().filter(|d| matches!(catalog::route(d), catalog::Route::RootVirtual | catalog::Route::NoHwid)).count(),
             not_checked_reasons: reasons,
             checked_by,
         });
@@ -204,6 +207,7 @@ pub fn coverage(
             checked: 0,
             updates: unmatched_updates,
             not_checked: 0,
+            no_driver: 0,
             not_checked_reasons: vec![],
             checked_by: vec![],
         });
@@ -220,6 +224,8 @@ pub fn coverage_block(lines: &[ClassCoverage], budget_note: Option<&str>) -> Str
     let checked: usize = lines.iter().map(|l| l.checked).sum();
     let updates: usize = lines.iter().map(|l| l.updates).sum();
     let not_checked: usize = lines.iter().map(|l| l.not_checked).sum();
+    let no_driver: usize = lines.iter().map(|l| l.no_driver).sum::<usize>().min(not_checked);
+    let real = total - no_driver;
     for l in lines {
         if l.group == "(update with no matching device)" {
             o += &format!(
@@ -255,7 +261,8 @@ pub fn coverage_block(lines: &[ClassCoverage], budget_note: Option<&str>) -> Str
         );
     }
     o += &format!(
-        "  Coverage: {checked} of {total} devices checked; {not_checked} not checked (reasons above); {updates} update(s) available.\n"
+        "  Coverage: {checked} of {real} devices with a driver checked; {} not checked; {updates} update(s) available. ({no_driver} virtual entries have no driver to check.)\n",
+        not_checked - no_driver
     );
     if let Some(n) = budget_note {
         o += &format!("  Coverage caveat: {n}\n");
@@ -575,10 +582,9 @@ mod tests {
         let mouse_wu = cov_wu.iter().find(|c| c.group == "hid-mouse").unwrap();
         assert_eq!(mouse_wu.checked, 1);
         assert!(mouse_wu.checked_by.iter().any(|s| s == "windows update"));
-        // Uncovered-class UIM is listed, not silently skipped.
+        // An unusual class is looked up like any other.
         let uim = cov.iter().find(|c| c.group == "uim").unwrap();
-        assert_eq!(uim.not_checked, 1);
-        assert!(uim.not_checked_reasons[0].contains("not covered"));
+        assert_eq!((uim.checked, uim.not_checked), (1, 0));
         // Always-reported groups exist even with no device.
         assert!(cov.iter().any(|c| c.group == "printer" && c.total == 0));
     }

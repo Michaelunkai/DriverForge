@@ -16,6 +16,7 @@ mod amd_gpu;
 mod amd_missing;
 mod bios_guide;
 mod catalog;
+mod cleanup;
 mod classreport;
 mod gcc;
 mod gcc_detect;
@@ -54,6 +55,7 @@ mod runtimes;
 mod scan;
 mod sha1;
 mod types;
+mod update_center;
 mod version;
 mod wupdater;
 mod wupolicy;
@@ -194,7 +196,7 @@ fn gather_with(facs: Vec<Factory>, devices: &[types::Device]) -> (Vec<(String, C
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 let running: Vec<&str> = names.iter().zip(&got).filter(|(_, g)| g.is_none()).map(|(n, _)| n.as_str()).collect();
-                progress(&report::heartbeat(&format!("waiting on {}", running.join(", "))));
+                report::waiting_on(&running.join(", "));
             }
             // Every sender gone (all providers finished or panicked): stop waiting.
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
@@ -477,6 +479,7 @@ fn msi_guard_levels(lines: &[String]) -> Vec<(&String, bool)> {
 
 /// Every vendor app window goes to the main screen. Returns how many are still elsewhere.
 fn show_apps_on_main_screen() -> usize {
+    dialog_guard::close_app_crash_boxes();
     gcc_launch::show_on_main_screen(&nvapp::app_exe(), "") + gcc_launch::show_gcc() + amd_app::show_amd_software() + amd_app::show_ryzen_master()
 }
 
@@ -508,6 +511,7 @@ fn restart_notice(pkg_reboot: bool, reasons: &[String], cause: &str) -> Option<S
 fn run() -> i32 {
     report::init_console();
     report::start_clock();
+    let run_started = std::time::SystemTime::now();
     let args = match cli::parse(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
@@ -547,7 +551,8 @@ fn run() -> i32 {
         println!("{}", if off == 0 { "All open vendor apps are on the main screen.".to_string() } else { format!("{off} window(s) could not be moved to the main screen.") });
         return if off == 0 { 0 } else { 1 };
     }
-    { let n = installer::purge_stale_work_dirs(false); if n > 0 { log::info(&format!("removed {n} stale DriverForge work folder(s) from C:")); } }
+    dialog_guard::close_app_crash_boxes();
+    { let n = installer::purge_stale_work_dirs(!dry); if n > 0 { log::info(&format!("removed {n} stale DriverForge work folder(s) from C:")); } }
     // Phase 6: Windows Update is a last resort, used only at the very end for
     // gaps no other source can cover (see gather_all). The guard is therefore
     // armed lazily, only when a WU phase actually runs, and the permanent
@@ -1024,6 +1029,11 @@ fn run() -> i32 {
                 incomplete.extend(provider::take_incomplete());
             }
         }
+        // The apps switch their own startup items back on when they open: off again now that they are open.
+        for l in perf::cleanup_boot_items() {
+            if l.starts_with("FAIL") { log::warn(&l) } else { log::info(&format!("after opening apps: {l}")) }
+        }
+        if !quiet { println!("  {} Windows startup kept lean: vendor apps start only when you open them.", report::green("✔")); }
         // Last look at all of them together: an app may have placed itself again after its own start.
         std::thread::sleep(std::time::Duration::from_secs(2));
         let off = show_apps_on_main_screen();
@@ -1162,7 +1172,11 @@ fn run() -> i32 {
         // Zero leftovers on C: move AMD repair sources to the F: cache, then drop extraction/log debris.
         for l in msi_guard::clean_c_leftovers() { log::info(&l); }
         let n = installer::purge_stale_work_dirs(true);
-        if n > 0 { log::info(&format!("removed {n} DriverForge leftover(s) from C: at run end")); }
+        let mut freed = cleanup::run(run_started, &gcc_sources::board().map(|b| b.bios_version).unwrap_or_default());
+        freed.items += n;
+        let l = format!("Cleaned up: {} leftover item(s) deleted, {:.1} MB freed.", freed.items, freed.bytes as f64 / 1_048_576.0);
+        log::info(&l);
+        if !args.json { println!("  {} {l}", report::green("✔")); }
     }
     {
         let block = report::end_summary(&rows, &gone);
@@ -1258,6 +1272,7 @@ fn apply_nvidia_max(quiet: bool) -> bool {
 }
 
 fn main() {
+    gcc_launch::quiet_crashes();
     std::thread::spawn(|| {
         std::thread::sleep(std::time::Duration::from_secs(GLOBAL_CEILING_SECS));
         eprintln!("WARNING: run exceeded {GLOBAL_CEILING_SECS} s and was stopped.");

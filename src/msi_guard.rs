@@ -149,8 +149,8 @@ pub fn keep_permanent_copy(package_name: &str) -> Option<PathBuf> {
 
 /// Run-end cleanup of what the AMD installers leave on C: (installed products in C:\AMD\...\Binaries stay).
 /// First every registered AMD msi gets a verified copy in the F: cache and its SourceList is pointed there,
-/// so repairs never need C:\AMD again; then the extraction folder and installer logs are removed
-/// (logs moved to the state folder). Returns log lines.
+/// so repairs never need C:\AMD again; then the extraction folder and installer logs are removed.
+/// Returns log lines.
 pub fn clean_c_leftovers() -> Vec<String> {
     let mut lines = vec![];
     let dir = format!("{}\\", cache_dir());
@@ -161,15 +161,6 @@ pub fn clean_c_leftovers() -> Vec<String> {
                 Ok(()) => lines.push(format!("C: cleanup: {} repair source -> {dir}", r.name)),
                 Err(e) => lines.push(format!("C: cleanup: source of {} not moved: {e}", r.name)),
             }
-        }
-    }
-    let logs = crate::log::state_dir().join("amd-logs");
-    let _ = std::fs::create_dir_all(&logs);
-    for d in [r"C:\AMD\Chipset_Software\Logs", r"C:\AMD\Chipset_Software_Backup\Logs"] {
-        let Ok(rd) = std::fs::read_dir(d) else { continue };
-        for e in rd.flatten() {
-            let to = logs.join(format!("{}-{}", if d.contains("Backup") { "backup" } else { "main" }, e.file_name().to_string_lossy()));
-            let _ = std::fs::copy(e.path(), &to);
         }
     }
     for d in [r"C:\AMD\Chipset_Software\Packages", r"C:\AMD\Chipset_Software\Logs", r"C:\AMD\Chipset_Software_Backup", r"C:\Temp\DriverForge-staging"] {

@@ -115,7 +115,7 @@ pub fn provider() -> Box<dyn Provider> {
 
 /// True when the candidate is the GCC package (executed via `install`, never by the generic runner).
 pub fn is_gcc(c: &Candidate) -> bool {
-    c.vendor == GCC_VENDOR && (c.component == GCC_COMPONENT || gcc_drivers::module_of(c).is_some())
+    c.vendor == GCC_VENDOR && (c.component == GCC_COMPONENT || gcc_drivers::module_of(c).is_some() || crate::update_center::is_ours(c))
 }
 
 /// Candidate only when GCC is missing or older than `rel`. Pure: decision testable offline.
@@ -160,10 +160,10 @@ pub fn install(c: &Candidate, dry_run: bool) -> Outcome {
     let out = match gcc_pkg::fetch(&rel, &work) {
         Ok(setup) => {
             crate::log::progress(&format!("Installing {} {} ... running", c.component, c.latest));
-            match gcc_drivers::module_of(c) {
+            if crate::update_center::is_ours(c) { crate::update_center::install(&setup, c) } else { match gcc_drivers::module_of(c) {
                 Some(ap) => gcc_install::install_module(&setup, &ap, &c.latest),
                 None => gcc_install::install_gcc(&setup, &c.latest, false),
-            }
+            } }
         }
         Err(e) => Outcome::Failed(format!("{} download: {e}", c.component)),
     };

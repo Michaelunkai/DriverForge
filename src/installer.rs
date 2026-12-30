@@ -448,7 +448,7 @@ pub fn purge_stale_work_dirs(all_debris: bool) -> usize {
 pub fn is_temp_leftover_name(name: &str) -> bool {
     const PREFIX: &[&str] = &[
         "DriverForgeInstTest_", "df-feed-", "df-bad-inf", "df-empty-inf", "df-oem-test", "df_core_cli", "df_http_",
-        "df_norun", "df_stray_test", "gccpkg-test-", "dd_vcredist_", "AMD_Chipset_Telemetry_LockCheck",
+        "df_norun", "df_stray_test", "df_cleanup_", "bios_ready_test", "gccpkg-test-", "gcc-install-test-", "gcc-log-test-", "dd_vcredist_", "AMD_Chipset_Telemetry_LockCheck",
     ];
     PREFIX.iter().any(|p| name.starts_with(p))
 }

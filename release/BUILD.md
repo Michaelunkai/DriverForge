@@ -2,7 +2,7 @@
 
 ## Rules
 - Only the Release agent and the orchestrator run `cargo build --release`.
-- Target dir is fixed: `F:/study/projects/DriverForge/.targets/release`. Never `cargo clean`. Never delete other `.targets/*` dirs.
+- Target dir is fixed: `F:/study/projects/DriverForge/.targets/release`. It may be deleted after a release to save space (about 1.3 GB); the next build then takes a few minutes longer.
 - Never overwrite `DriverForge.exe` in the project root. The orchestrator copies the built exe there.
 - Real installs are forbidden for test runs. Smoke checks use `--help` and `--scan-only --dry-run` only.
 

@@ -56,11 +56,52 @@ pub fn pick_scheme(getactive_output: &str) -> &'static str {
 }
 
 /// Task names DriverForge ever created at logon (removed on every run; nothing is ever created).
-pub const LEFTOVER_TASKS: [&str; 8] = [TASK_NAME, "DriverForgeAuto", "AMDInstallUEP", "AMD Install Manager - Check For Updates", "MichMaxPerfPlan", "AMDNoiseSuppression", "GCC", "GCC Auto Update to Latest"];
+pub const LEFTOVER_TASKS: [&str; 7] = [TASK_NAME, "DriverForgeAuto", "AMDInstallUEP", "AMD Install Manager - Check For Updates", "MichMaxPerfPlan", "AMDNoiseSuppression", "GCC Auto Update to Latest"];
 
-/// GIGABYTE services that the GCC installer sets to start with Windows; DriverForge sets them to
-/// Manual (demand) so nothing GIGABYTE starts at boot; GCC still starts them when it is opened.
-pub const GIGABYTE_BOOT_SERVICES: [&str; 1] = ["GigabyteUpdateService"];
+/// Vendor tasks that open their app's background part at logon. Disabled, never deleted: the apps open and work the
+/// same without them, and one click in Task Scheduler brings a task back.
+pub const LOGON_TASKS: [&str; 5] = ["GCC", "Cloud", "StartCN", "StartDVR", "AIMemoryBoost"];
+
+/// The program each generic task name must start, so a task of the user with the same name is never touched.
+fn is_vendor_task(xml: &str) -> bool {
+    let x = xml.to_ascii_lowercase();
+    x.contains(r"\gigabyte\") || x.contains(r"\amd\cnext\")
+}
+
+/// Run values that only start vendor helpers at logon (switched off the way Task Manager does it, not deleted).
+/// The Realtek one is a second copy of the audio service, which keeps running on its own.
+pub const RUN_HELPERS: [&str; 2] = ["RtkAudUService", "Logitech Download Assistant"];
+
+/// Vendor services that need not start with Windows: set to Manual, their app starts them when it is opened.
+/// Drivers' own services (AMD V-Cache, AMD External Events, Realtek audio, NVIDIA display) are never touched.
+pub const VENDOR_BOOT_SERVICES: [&str; 5] = ["GigabyteUpdateService", "NvContainerLocalSystem", "AorusLcdService", "GBTECService", "OptionsPlusUpdaterService"];
+
+/// Task Manager's "disabled" mark for a Run value.
+const RUN_DISABLED: [u8; 12] = [3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+fn disable_vendor_startup(log: &mut Vec<String>) -> usize {
+    use winreg::{enums::*, RegKey, RegValue};
+    let mut left = 0;
+    for t in LOGON_TASKS {
+        let (exists, xml) = run("schtasks", &["/query".into(), "/tn".into(), t.into(), "/xml".into()]);
+        if !exists || !is_vendor_task(&xml) || xml.contains("<Enabled>false</Enabled>") { continue; }
+        let (ok, out) = run("schtasks", &["/change".into(), "/tn".into(), t.into(), "/disable".into()]);
+        log.push(format!("{} startup task {t} disabled{}", if ok { "ok" } else { "FAIL" }, if ok { String::new() } else { format!(" -> {}", out.trim()) }));
+        if !ok { left += 1; }
+    }
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let has = |n: &str| hklm.open_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run").is_ok_and(|k| k.get_raw_value(n).is_ok());
+    for n in RUN_HELPERS.iter().filter(|n| has(n)) {
+        let Ok((k, _)) = hklm.create_subkey(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run") else { continue };
+        // An odd first byte means already disabled.
+        if k.get_raw_value(n).is_ok_and(|v| v.bytes.first().is_some_and(|b| b % 2 == 1)) { continue; }
+        match k.set_raw_value(n, &RegValue { vtype: REG_BINARY, bytes: RUN_DISABLED.to_vec() }) {
+            Ok(()) => log.push(format!("ok startup entry {n} disabled")),
+            Err(e) => { left += 1; log.push(format!("FAIL startup entry {n}: {e}")) }
+        }
+    }
+    left
+}
 
 /// True when a Run/RunOnce value was added at boot by an AMD installer (AMDNoiseSuppression etc.).
 pub fn is_amd_boot_value(name: &str) -> bool {
@@ -127,7 +168,8 @@ pub fn cleanup_boot_items() -> Vec<String> {
             }
         }
     }
-    for s in GIGABYTE_BOOT_SERVICES {
+    left += disable_vendor_startup(&mut log);
+    for s in VENDOR_BOOT_SERVICES {
         let (exists, q) = run("sc", &["qc".into(), s.into()]);
         if exists && q.to_ascii_uppercase().contains("AUTO_START") {
             let (ok, out) = run("sc", &["config".into(), s.into(), "start=".into(), "demand".into()]);
@@ -208,6 +250,13 @@ mod tests {
     fn leftover_tasks_cover_the_old_auto_task() {
         assert!(LEFTOVER_TASKS.contains(&"DriverForgeAuto") && LEFTOVER_TASKS.contains(&TASK_NAME));
         assert!(is_ours("DriverForge", "") && is_ours("x", r"F:\study\DriverForge\DriverForge.exe") && !is_ours("OneDrive", r"C:\x.exe"));
+    }
+    #[test]
+    fn only_vendor_tasks_with_generic_names_are_disabled() {
+        assert!(is_vendor_task(r"<Command>C:\Program Files\GIGABYTE\Control Center\GCC.exe</Command>"));
+        assert!(is_vendor_task(r"<Command>C:\Program Files\AMD\CNext\CNext\cncmd.exe</Command>"));
+        assert!(!is_vendor_task(r"<Command>C:\Users\me\cloud-sync.exe</Command>"));
+        for s in ["amd3dvcacheSvc", "AMD External Events Utility", "RtkAudioUniversalService", "NVDisplay.ContainerLocalSystem"] { assert!(!VENDOR_BOOT_SERVICES.contains(&s)); }
     }
     #[test]
     fn amd_boot_values_matched() {

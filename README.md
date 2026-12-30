@@ -2,7 +2,7 @@
 
 One pure-Rust Windows executable (`DriverForge.exe`) that scans this PC, finds missing or outdated
 drivers and vendor components, fetches the latest version, verifies it and installs it silently.
-No PowerShell, Python or curl is used at runtime.
+PowerShell is used at runtime for one step only: reading the live list of Control Center's Update Center.
 
 Platform: Windows 10/11 x64. Run as Administrator (the exe requests elevation through its manifest).
 
@@ -69,7 +69,8 @@ errors (exit `64`).
   - Any other exit code fails and appends the tail of the Inno log.
   - A timeout fails with a "timed out" message.
   - After the run the registry version must equal the expected version.
-- Gigabyte components (Performance Library, Storage Library, A.I. Snatch, RGB, Fan, GIO/ACPI-WMI, update service, board chipset/audio/LAN/Wi-Fi/Bluetooth) are detected from the registry. **Not yet updated:** no install candidates are produced for them, so GIGABYTE components are not updated by this release (see GAPS.md).
+- Every Control Center module that belongs to this PC is installed or updated from GIGABYTE's update server.
+- Update Center: on every run the live list for this PC is read from GIGABYTE's own library, and everything it offers is installed silently (`-s`, GIGABYTE signature required). Never installed: Norton. The BIOS is left to `updatebios`.
 - At the end, GCC is started de-elevated and its window is checked (one relaunch on failure), unless `--no-launch`, a dry run, a scan, or a pending restart. The exe must carry a GIGABYTE Authenticode signature. **Not verified on a real PC:** the launch has not been run live (GAPS.md 12c). Code review passed.
 
 ## Run flow
@@ -103,6 +104,19 @@ errors (exit `64`).
 ## Max performance (permanent)
 
 Every real run (and a logon task `DriverForge-MaxPerformance`, `--apply-performance`) sets: power plan (your own active plan is kept and tuned; stock Balanced is replaced by Ultimate Performance), CPU min/max 100 %, boost mode aggressive, no core parking, PCIe link-state power saving off, USB selective suspend off, Game Mode on, hardware GPU scheduling on, best-performance visual effects.
+
+## Device coverage
+
+- Every present device with a driver is looked up, whatever its class, including chipset (ACPI) devices. A device is searched by model id and by its exact board id, and every newer package is checked against the device's hardware ids.
+- Skipped on purpose: virtual entries without a driver, packages made only for a newer Windows release, and audio effect components (they come with the audio driver).
+
+## Windows startup
+
+Every real run switches off the background parts that vendor apps start with Windows (GIGABYTE Control Center, AMD Software, NVIDIA App, Logi Options+ updater, Realtek helper). Nothing is deleted: tasks and startup entries are disabled, services are set to Manual, and the apps start what they need when opened. An app can switch its item back on when it is opened by hand; the next run switches it off again. Driver services are never touched.
+
+## Cleanup
+
+Every real run deletes its own temporary files on C:, installer leftovers (`C:\AMD`, `C:\NVIDIA\DisplayDriver`, AMD install logs, its winget downloads), staged downloads, and prepared BIOS files that are not newer than the installed BIOS. The log is kept under 2 MB. Kept on purpose: `.state\msi-cache` (about 340 MB), which Windows Installer needs to repair or update the AMD packages.
 
 ## BIOS update
 

@@ -28,6 +28,15 @@ pub fn is_installer_dialog(title: &str, class: &str, text: &str) -> bool {
             || x.contains("amd_chipset_drivers.msi"))
 }
 
+/// Pure: the box Windows leaves on screen when one of the apps DriverForge opens has crashed
+/// ("AMD Ryzen Master: AMD Ryzen Master.exe - Application Error"). It is often empty and never goes away by itself.
+pub fn is_app_crash_box(title: &str, class: &str) -> bool {
+    let t = title.to_ascii_lowercase();
+    class == "#32770"
+        && [" - application error", " - system error", " - bad image", " - unable to locate component"].iter().any(|e| t.ends_with(e))
+        && ["ryzen master", "nvidia app", "gcc.exe", "gigabyte", "radeonsoftware", "amdrs", "driverforge"].iter().any(|a| t.contains(a))
+}
+
 /// Pure: a Windows Installer progress box ("Preparing to install... Cancel"): closing it CANCELS the install, so it is left alone.
 pub fn is_progress_dialog(text: &str) -> bool {
     let x = text.to_ascii_lowercase();
@@ -99,6 +108,26 @@ mod imp {
         BOOL(1)
     }
 
+    unsafe extern "system" fn crash_cb(h: HWND, l: LPARAM) -> BOOL {
+        let mut cb = [0u16; 128];
+        let n = GetClassNameW(h, &mut cb).max(0) as usize;
+        let title = text_of(h);
+        if IsWindowVisible(h).as_bool() && is_app_crash_box(&title, &String::from_utf16_lossy(&cb[..n])) {
+            (*(l.0 as *mut Vec<String>)).push(title);
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+        BOOL(1)
+    }
+
+    /// Closes the crash boxes of the apps DriverForge opens; returns their titles.
+    pub fn close_crash_boxes() -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        unsafe {
+            let _ = EnumWindows(Some(crash_cb), LPARAM(&mut found as *mut _ as isize));
+        }
+        found
+    }
+
     /// Enumerates top-level windows, closes installer dialogs, returns what was read from them.
     pub fn sweep() -> Vec<String> {
         let mut found: Vec<String> = Vec::new();
@@ -106,6 +135,14 @@ mod imp {
             let _ = EnumWindows(Some(top_cb), LPARAM(&mut found as *mut _ as isize));
         }
         found
+    }
+}
+
+/// Close leftover crash boxes of the apps DriverForge opens (logged with their title).
+pub fn close_app_crash_boxes() {
+    #[cfg(windows)]
+    for t in imp::close_crash_boxes() {
+        crate::log::info(&format!("closed a leftover crash box: {t}"));
     }
 }
 
@@ -141,6 +178,15 @@ pub fn visible_installer_windows() -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_crash_boxes_of_our_apps_are_closed() {
+        assert!(is_app_crash_box("AMD Ryzen Master: AMD Ryzen Master.exe - Application Error", "#32770"));
+        assert!(is_app_crash_box("NVIDIA App.exe - System Error", "#32770"));
+        assert!(!is_app_crash_box("game.exe - Application Error", "#32770"));
+        assert!(!is_app_crash_box("AMD Ryzen Master", "Qt6111QWindowIcon"));
+        assert!(!is_app_crash_box("AMD Ryzen Master: AMD Ryzen Master.exe - Application Error", "Notepad"));
+    }
 
     #[test]
     fn progress_box_is_left_alone() {

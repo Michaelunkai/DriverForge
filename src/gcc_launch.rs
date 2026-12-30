@@ -156,10 +156,30 @@ pub fn find_gcc_exe() -> Option<PathBuf> {
     None
 }
 
+/// Start an app that runs as administrator anyway (AMD Ryzen Master) directly from this elevated process. It then
+/// inherits `quiet_crashes`: if it ever crashes, Windows ends it without leaving an empty error box on screen.
+fn start_elevated(exe: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    let dir = exe.parent().ok_or_else(|| format!("no folder for {}", exe.display()))?;
+    let spawn = |flags: u32| std::process::Command::new(exe).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(flags).spawn();
+    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, plus CREATE_BREAKAWAY_FROM_JOB so closing the terminal never closes the app.
+    spawn(0x0100_0208).or_else(|_| spawn(0x208)).map(|_| ()).map_err(|e| format!("could not start {}: {e}", exe.display()))
+}
+
+/// Crashes of this program and of everything it starts end quietly instead of leaving an error box on screen.
+pub fn quiet_crashes() {
+    use windows::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS, SEM_NOGPFAULTERRORBOX, SEM_NOOPENFILEERRORBOX};
+    unsafe { SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX) };
+}
+
 /// Start `exe` as the interactive desktop user: Shell.Application::ShellExecute runs in explorer.exe,
 /// so the app does not inherit this process's elevation. Exe and folder are separate BSTR arguments (no cmd, no shell string).
 /// The window is verified by the caller (`wait_for_window`), not here.
 fn start_detached(exe: &Path) -> Result<(), String> {
+    if exe.file_name().is_some_and(|n| n.eq_ignore_ascii_case("AMD Ryzen Master.exe")) && crate::installer::is_admin() {
+        return start_elevated(exe);
+    }
     use windows::core::{BSTR, GUID, PCWSTR, w};
     use windows::Win32::System::Com::{
         CLSIDFromProgID, CoCreateInstance, CoInitializeEx, CoUninitialize, IDispatch, CLSCTX_INPROC_SERVER,

@@ -6,11 +6,9 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const BASE: &str = "https://www.catalog.update.microsoft.com";
-const COMMON_CLASSES: &[&str] = &[
-    "media", "net", "wifi", "bluetooth", "system", "hdc", "scsiadapter", "usb", "image", "camera",
-    "sensor", "firmware", "biometric", "smartcardreader", "softwarecomponent", "monitor", "hidclass", "hid",
-    "diskdrive", "cdrom", "mtd", "printer", "ports", "processor", "display", "extension", "audioendpoint",
-];
+/// Audio effect components belong to one audio driver package: a build made for another PC would break the
+/// sound effects, so they are updated together with the audio driver, never on their own.
+const BUNDLED_CLASSES: &[&str] = &["audioprocessingobject"];
 
 /// Pure: per device class, (total devices, devices the catalog will look up).
 pub fn class_summary(devices: &[Device]) -> Vec<(String, usize, usize)> {
@@ -93,13 +91,21 @@ pub fn parse_search(html: &str) -> Vec<Entry> {
         if title.is_empty() {
             continue;
         }
+        // Many rows carry "n/a" as version; the real version is then the last number in the title.
+        static TITLE_VER: OnceLock<Regex> = OnceLock::new();
+        let mut version = strip(&c[5]);
+        if !version.starts_with(|c: char| c.is_ascii_digit()) {
+            if let Some(m) = re(&TITLE_VER, r"\d+(?:\.\d+){1,3}").find_iter(&title).last() {
+                version = m.as_str().to_string();
+            }
+        }
         out.push(Entry {
             update_id: id.to_lowercase(),
             title,
             products: strip(&c[2]),
             classification: strip(&c[3]),
             date,
-            version: strip(&c[5]),
+            version,
             size_bytes: size.captures(&c[6]).and_then(|m| m[1].parse().ok()),
         });
     }
@@ -168,6 +174,16 @@ fn vendor_handled(d: &Device) -> bool {
     amd || nvidia_gpu
 }
 
+/// Root/software/virtual node with no driver of its own to look up. A chipset (ACPI) node counts only
+/// when it is healthy and has no driver at all; every other ACPI device is looked up like any device.
+fn is_virtual_node(d: &Device, first_upper: &str) -> bool {
+    first_upper.starts_with("ROOT\\")
+        || first_upper.starts_with("SWD\\")
+        || first_upper.starts_with("BTH\\")
+        || first_upper.contains("\\VIRTUAL")
+        || (first_upper.starts_with("ACPI\\") && d.problem_code == 0 && d.driver_version.is_none())
+}
+
 /// Why `wanted` skipped this device; None when the Catalog will look it up.
 /// Mirrors `wanted` branch for branch — keep the two in sync (see test below).
 fn skip_reason(d: &Device) -> Option<&'static str> {
@@ -178,7 +194,7 @@ fn skip_reason(d: &Device) -> Option<&'static str> {
         return Some("handled by the AMD/NVIDIA provider");
     }
     let first = d.hardware_ids[0].to_uppercase();
-    if first.starts_with("ROOT\\") || first.starts_with("SWD\\") || first.starts_with("BTH\\") || first.starts_with("ACPI\\") || first.contains("\\VIRTUAL") {
+    if is_virtual_node(d, &first) {
         return Some("root/software/virtual device (no Catalog driver)");
     }
     // Healthy + driver present: only a problem/missing driver is always looked up.
@@ -187,8 +203,8 @@ fn skip_reason(d: &Device) -> Option<&'static str> {
         if m.contains("microsoft") || m.starts_with("(standard") {
             return Some("healthy Windows inbox device (updates via Windows Update)");
         }
-        if !COMMON_CLASSES.contains(&d.class.to_lowercase().as_str()) {
-            return Some("healthy device in a class the Catalog sweep does not cover");
+        if BUNDLED_CLASSES.contains(&d.class.to_lowercase().as_str()) {
+            return Some("audio effect component (updated together with the audio driver)");
         }
     }
     None
@@ -207,8 +223,8 @@ pub(crate) enum Route {
     Nvidia,
     /// Healthy inbox device: only Windows Update carries its updates.
     WindowsUpdateOnly,
-    /// Healthy device in a class the Catalog sweep does not cover.
-    UncoveredClass,
+    /// Audio effect component: updated together with the audio driver package.
+    BundledWithAudio,
     /// No hardware id: no source can look it up.
     NoHwid,
     /// Root/software/virtual node: no driver to check.
@@ -231,8 +247,8 @@ pub(crate) fn route(d: &Device) -> Route {
         Some("healthy Windows inbox device (updates via Windows Update)") => {
             Route::WindowsUpdateOnly
         }
-        Some("healthy device in a class the Catalog sweep does not cover") => {
-            Route::UncoveredClass
+        Some("audio effect component (updated together with the audio driver)") => {
+            Route::BundledWithAudio
         }
         Some("no hardware id") => Route::NoHwid,
         Some("root/software/virtual device (no Catalog driver)") => Route::RootVirtual,
@@ -263,15 +279,15 @@ fn wanted(d: &Device) -> bool {
         return false;
     }
     let first = d.hardware_ids[0].to_uppercase();
-    // Software, root, ACPI and virtual devices never get a Catalog driver worth installing.
-    if first.starts_with("ROOT\\") || first.starts_with("SWD\\") || first.starts_with("BTH\\") || first.starts_with("ACPI\\") || first.contains("\\VIRTUAL") {
+    // Software, root and virtual devices never get a Catalog driver worth installing.
+    if is_virtual_node(d, &first) {
         return false;
     }
     // Missing driver / driver problem: always look. Otherwise skip Windows inbox ("Microsoft",
     // "(Standard ...)") devices, whose updates come through Windows Update.
     let m = d.manufacturer.to_lowercase();
     let generic = m.contains("microsoft") || m.starts_with("(standard");
-    d.problem_code != 0 || d.driver_version.is_none() || (!generic && COMMON_CLASSES.contains(&d.class.to_lowercase().as_str()))
+    d.problem_code != 0 || d.driver_version.is_none() || (!generic && !BUNDLED_CLASSES.contains(&d.class.to_lowercase().as_str()))
 }
 
 pub fn search_url(key: &str) -> String {
@@ -351,18 +367,65 @@ pub fn parse_supported_ids(html: &str) -> Vec<String> {
 }
 
 /// True when the package lists one of the device's hardware/compatible ids.
+#[allow(dead_code)]
 pub fn applies_to(device: &Device, supported: &[String]) -> bool {
     let set: std::collections::HashSet<&str> = supported.iter().map(|x| x.as_str()).collect();
     device.hardware_ids.iter().chain(device.compat_ids.iter()).any(|h| set.contains(h.to_lowercase().as_str()))
 }
 
-/// Entries in preference order (same filter/ordering as `pick_best`).
+/// Windows 11 feature release as a sortable number: "25H2" -> 252.
+fn release_num(s: &str) -> Option<u32> {
+    let (y, h) = s.trim().split_once(['H', 'h'])?;
+    Some(y.parse::<u32>().ok()? * 10 + h.parse::<u32>().ok()?)
+}
+
+/// Release of this Windows (None when it cannot be read: nothing is filtered then).
+fn this_release() -> Option<u32> {
+    static R: OnceLock<Option<u32>> = OnceLock::new();
+    *R.get_or_init(|| {
+        let k = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE).open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion").ok()?;
+        release_num(&k.get_value::<String, _>("DisplayVersion").ok()?)
+    })
+}
+
+/// True when the row is only for a Windows release newer than `release`.
+fn too_new_for(products: &str, release: Option<u32>) -> bool {
+    static V: OnceLock<Regex> = OnceLock::new();
+    let Some(rel) = release else { return false };
+    let min = re(&V, r"\b(\d{2}[Hh]\d)\b").captures_iter(products).filter_map(|c| release_num(&c[1])).min();
+    min.is_some_and(|m| m > rel)
+}
+
+/// Entries in preference order. "Windows 10 ... and later" packages apply to Windows 11 too.
 pub fn ranked(entries: &[Entry]) -> Vec<&Entry> {
-    let ok: Vec<&Entry> = entries.iter().filter(|e| !is_arm(e) && e.classification.to_lowercase().contains("driver")).collect();
-    let w11: Vec<&Entry> = ok.iter().copied().filter(|e| e.products.contains("Windows 11")).collect();
+    ranked_for(entries, this_release())
+}
+
+fn ranked_for(entries: &[Entry], release: Option<u32>) -> Vec<&Entry> {
+    let ok: Vec<&Entry> = entries.iter().filter(|e| !is_arm(e) && e.classification.to_lowercase().contains("driver") && !too_new_for(&e.products, release)).collect();
+    let w11: Vec<&Entry> = ok.iter().copied().filter(|e| e.products.contains("Windows 11") || e.products.to_lowercase().contains("and later")).collect();
     let mut pool = if w11.is_empty() { ok } else { w11 };
     pool.sort_by(|a, b| b.date.cmp(&a.date).then_with(|| crate::version::cmp(&b.version, &a.version)));
     pool
+}
+
+/// Position of the most specific device id the package supports (0 = exact match; Windows prefers the lowest).
+/// A healthy device is matched by its hardware ids only: a generic compatible-id driver is not an update.
+fn match_rank(device: &Device, supported: &[String]) -> Option<usize> {
+    let set: std::collections::HashSet<&str> = supported.iter().map(|x| x.as_str()).collect();
+    let generic = if is_missing_driver(device) { device.compat_ids.as_slice() } else { &[] };
+    device.hardware_ids.iter().chain(generic).position(|h| set.contains(h.to_lowercase().as_str()))
+}
+
+/// Position of the id the installed driver matched. Windows never replaces it with a less specific match.
+fn installed_rank(d: &Device) -> Option<usize> {
+    if d.pnp_id.is_empty() || is_missing_driver(d) {
+        return None;
+    }
+    let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
+    let drv: String = hklm.open_subkey(format!(r"SYSTEM\CurrentControlSet\Enum\{}", d.pnp_id)).ok()?.get_value("Driver").ok()?;
+    let id: String = hklm.open_subkey(format!(r"SYSTEM\CurrentControlSet\Control\Class\{drv}")).ok()?.get_value("MatchingDeviceId").ok()?;
+    d.hardware_ids.iter().chain(d.compat_ids.iter()).position(|h| h.eq_ignore_ascii_case(&id))
 }
 
 /// Fetch the details page of an update and check it really supports this device.
@@ -384,7 +447,8 @@ fn package_applies(device: &Device, update_id: &str, fetch: Fetch, deadline: Ins
                 if ids.is_empty() {
                     return Err(format!("details page for {update_id} listed no hardware ids"));
                 }
-                return Ok(applies_to(device, &ids));
+                let Some(rank) = match_rank(device, &ids) else { return Ok(false) };
+                return Ok(installed_rank(device).is_none_or(|cur| rank <= cur));
             }
             Err(e) => last = e,
         }
@@ -397,7 +461,7 @@ const WORKERS: usize = 8;
 /// Pause after each lookup, per worker, to stay polite to the Catalog.
 const PAUSE_MS: u64 = 1200;
 /// Whole-provider wall-clock limit; devices not reached by then are reported as partial.
-const TOTAL_BUDGET: Duration = Duration::from_secs(150);
+const TOTAL_BUDGET: Duration = Duration::from_secs(300);
 /// Per-request limit, enforced here (the HTTP agent's read timeout is longer).
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -433,12 +497,25 @@ pub fn is_missing_driver(d: &Device) -> bool {
     d.problem_code != 0 || d.driver_version.is_none()
 }
 
-/// Catalog query keys for a device: hardware ids first, then compatible ids, SUBSYS/REV dropped, deduped.
+/// Catalog query keys for a device: hardware ids first, then compatible ids, REV dropped, deduped.
+/// A healthy device is searched by its model id and, when it has one, by its exact board id (SUBSYS): the
+/// model search shows only the newest 25 of up to 1000 packages, most of them made for other PCs.
 /// Only missing-driver devices get the compatible ids (a generic match for a device with no driver at all).
 pub fn query_keys(d: &Device) -> Vec<String> {
     let mut seen = std::collections::HashSet::new();
-    let ids: Vec<&String> = if is_missing_driver(d) { d.hardware_ids.iter().chain(d.compat_ids.iter()).collect() } else { d.hardware_ids.iter().take(1).collect() };
-    ids.into_iter().map(|h| search_key(h)).filter(|k| !k.is_empty() && seen.insert(k.to_uppercase())).collect()
+    // The Catalog knows ACPI devices as ACPI\AMDI0030; the ACPI\VEN_AMDI&DEV_0030 form finds nothing.
+    let usable = |h: &&String| !h.to_uppercase().starts_with("ACPI\\VEN_") && !h.starts_with('*');
+    let mut ids: Vec<&String> = if is_missing_driver(d) { d.hardware_ids.iter().chain(d.compat_ids.iter()).filter(usable).collect() } else { d.hardware_ids.iter().filter(usable).take(1).collect() };
+    if ids.is_empty() {
+        ids = d.hardware_ids.iter().take(1).collect();
+    }
+    let mut keys: Vec<String> = ids.into_iter().map(|h| search_key(h)).collect();
+    if let Some(h) = d.hardware_ids.iter().find(|h| h.to_uppercase().contains("&SUBSYS_")) {
+        let end = h.to_uppercase().find("&REV").unwrap_or(h.len());
+        keys.push(h[..end].to_string());
+    }
+    keys.retain(|k| !k.is_empty() && seen.insert(k.to_uppercase()));
+    keys
 }
 
 fn lookup(d: &Device, key: &str, fetch: Fetch, deadline: Instant) -> Result<Option<Candidate>, String> {
@@ -449,14 +526,32 @@ fn lookup(d: &Device, key: &str, fetch: Fetch, deadline: Instant) -> Result<Opti
     if is_missing_driver(d) {
         crate::log::info(&format!("catalog: missing driver for \"{}\": querying {} id(s): {}", d.name, keys.len(), keys.join(", ")));
     }
-    let mut last = Ok(None);
+    // Every key is searched and the newest applicable package wins; one failed search makes the check
+    // incomplete only when no other key found an update.
+    let mut best: Option<Candidate> = None;
+    let mut failed = None;
     for k in keys {
-        last = lookup_key(d, &k, fetch, deadline);
-        if matches!(last, Ok(Some(_))) || Instant::now() >= deadline {
+        match lookup_key(d, &k, fetch, deadline) {
+            Ok(Some(c)) => {
+                if best.as_ref().is_none_or(|b| crate::version::is_newer(&c.latest, &b.latest)) {
+                    best = Some(c);
+                }
+                if is_missing_driver(d) {
+                    break;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => failed = Some(e),
+        }
+        if Instant::now() >= deadline {
             break;
         }
     }
-    last
+    match (best, failed) {
+        (Some(c), _) => Ok(Some(c)),
+        (None, Some(e)) => Err(e),
+        (None, None) => Ok(None),
+    }
 }
 
 fn lookup_key(d: &Device, key: &str, fetch: Fetch, deadline: Instant) -> Result<Option<Candidate>, String> {
@@ -504,13 +599,22 @@ fn lookup_key_with(d: &Device, key: &str, fetch: Fetch, resolve: CabResolver, de
     if !ok {
         return Err(format!("search {key} failed: {last}"));
     }
-    // Walk the newest packages until one really supports this device (the Catalog search is fuzzy).
+    // Walk every package that would really be an update, newest first, until one supports this device
+    // (the Catalog search is fuzzy, and one version often fills many rows made for different PCs).
     let mut chosen: Option<&Entry> = None;
-    for e in ranked(&entries).into_iter().take(4) {
-        if let Some(inst) = &d.driver_version {
-            if !crate::version::is_newer(&e.version, inst) {
-                break; // sorted newest first: nothing further down can be newer
-            }
+    let mut unreadable: Option<String> = None;
+    for e in ranked(&entries) {
+        if d.driver_version.as_ref().is_some_and(|inst| !crate::version::is_newer(&e.version, inst)) {
+            continue;
+        }
+        // Windows ranks a driver by its date before its version, so a package published before the
+        // installed driver's date would be staged but never selected; it is not a real update.
+        if d.driver_date.as_ref().is_some_and(|i| !e.date.is_empty() && e.date.as_str() < i.as_str()) {
+            continue;
+        }
+        if Instant::now() >= deadline {
+            unreadable = Some(format!("search {key}: time limit reached before every package was checked"));
+            break;
         }
         match package_applies(d, &e.update_id, fetch, deadline) {
             Ok(true) => {
@@ -518,23 +622,15 @@ fn lookup_key_with(d: &Device, key: &str, fetch: Fetch, resolve: CabResolver, de
                 break;
             }
             Ok(false) => crate::log::info(&format!("catalog: {} not applicable to {}", e.title, d.name)),
-            Err(er) => return Err(er),
+            Err(er) => unreadable = Some(er),
         }
     }
-    let Some(best) = chosen else { return Ok(None) };
-    if let Some(inst) = &d.driver_version {
-        if !crate::version::is_newer(&best.version, inst) {
-            return Ok(None);
-        }
-    }
-    // Windows ranks a driver by its date before its version, so a package published before the
-    // installed driver's date would be staged but never selected; it is not a real update.
-    if let Some(idate) = &d.driver_date {
-        if !best.date.is_empty() && best.date.as_str() < idate.as_str() {
-            crate::log::info(&format!("catalog: {} skipped, package date {} older than installed {}", d.name, best.date, idate));
-            return Ok(None);
-        }
-    }
+    let Some(best) = chosen else {
+        return match unreadable {
+            Some(e) => Err(e),
+            None => Ok(None),
+        };
+    };
     let mut cab = Err(String::new());
     for attempt in 0..3 {
         if attempt > 0 {
@@ -597,7 +693,8 @@ impl Provider for P {
         let mut jobs: Vec<(&Device, String)> = Vec::new();
         for d in devices.iter().filter(|d| wanted(d)) {
             let key = search_key(&d.hardware_ids[0]);
-            if seen.insert(key.to_uppercase()) {
+            // Two devices of one model can differ in board id or installed version: both are checked.
+            if seen.insert((d.hardware_ids[0].to_uppercase(), d.driver_version.clone(), d.problem_code != 0)) {
                 jobs.push((d, key));
             }
         }
@@ -656,6 +753,10 @@ fn run_jobs(jobs: &[(&Device, String)], fetch: Fetch, deadline: Instant, workers
         }
     });
     let started = next.load(std::sync::atomic::Ordering::SeqCst).min(jobs.len());
+    // Devices never reached count as not checked in the final report too.
+    for (_, key) in &jobs[started..] {
+        note_failed_lookup(key);
+    }
     (results.into_inner().unwrap_or_default(), jobs.len() - started)
 }
 pub fn provider() -> Box<dyn Provider> {
@@ -664,33 +765,67 @@ pub fn provider() -> Box<dyn Provider> {
 
 #[cfg(test)]
 mod tests {
-    /// Table of every Windows device setup class DriverForge knows: (class, checked on a healthy third-party device).
-    /// Classes with `false` are still checked whenever the driver is missing or has a problem code.
-    const ALL_CLASSES: &[(&str, bool)] = &[
-        ("media", true), ("net", true), ("wifi", true), ("bluetooth", true), ("system", true), ("hdc", true),
-        ("scsiadapter", true), ("usb", true), ("image", true), ("camera", true), ("sensor", true), ("firmware", true),
-        ("biometric", true), ("smartcardreader", true), ("softwarecomponent", true), ("monitor", true), ("hidclass", true),
-        ("hid", true), ("diskdrive", true), ("cdrom", true), ("mtd", true), ("printer", true), ("ports", true),
-        ("processor", true), ("display", true), ("extension", true), ("audioendpoint", true),
-        ("bluetoothradio", false), ("volume", false), ("battery", false), ("computer", false), ("keyboard", false),
-        ("mouse", false), ("unknown", false), ("pnpprinters", false), ("printqueue", false), ("proximity", false),
-        ("securitydevices", false), ("usbdevice", false), ("wpd", false), ("votingdevices", false),
-    ];
-
     #[test]
-    fn every_device_class_in_table_is_checked() {
-        // 1. Every class the scanner queries is in the table (no hidden class).
-        for c in COMMON_CLASSES {
-            assert!(ALL_CLASSES.iter().any(|(n, q)| n == c && *q), "common class {c} missing from table");
-        }
-        // 2. Every table row behaves as declared, and none is skipped when its driver is missing.
-        for (c, healthy) in ALL_CLASSES {
+    fn every_device_class_is_checked() {
+        for c in ["media", "net", "bluetooth", "system", "usb", "usbdevice", "securitydevices", "volume", "battery", "keyboard", "mouse", "printqueue", "wpd", "neverseenbefore", ""] {
             let mk = |ver: Option<&str>| Device { class: c.to_string(), manufacturer: "Acme".into(), hardware_ids: vec![r"PCI\VEN_1234&DEV_5678".into()], driver_version: ver.map(Into::into), ..Default::default() };
             assert!(wanted(&mk(None)), "class {c} skipped although driver missing");
-            assert_eq!(wanted(&mk(Some("1.0"))), *healthy, "class {c} healthy-device check mismatch");
+            assert!(wanted(&mk(Some("1.0"))), "class {c} skipped on a healthy device");
         }
-        assert_eq!(ALL_CLASSES.iter().filter(|(_, q)| *q).count(), COMMON_CLASSES.len());
-        println!("classes covered: {}", ALL_CLASSES.len());
+    }
+
+    #[test]
+    fn chipset_acpi_devices_are_checked_by_their_catalog_id() {
+        let ids = vec![r"ACPI\VEN_AMDI&DEV_0030".to_string(), r"ACPI\AMDI0030".into(), "*AMDI0030".into()];
+        let d = Device { class: "System".into(), manufacturer: "Advanced Micro Devices, Inc".into(), hardware_ids: ids, driver_version: Some("2.2.0.137".into()), ..Default::default() };
+        assert!(wanted(&d));
+        assert_eq!(query_keys(&d), vec![r"ACPI\AMDI0030".to_string()]);
+        let node = Device { driver_version: None, ..d.clone() };
+        assert_eq!(route(&node), Route::RootVirtual, "healthy ACPI node without a driver");
+        assert!(wanted(&Device { problem_code: 28, ..node }), "ACPI device with a missing driver");
+    }
+
+    fn page(rows: &[(&str, &str, &str, &str)]) -> String {
+        rows.iter().enumerate().map(|(i, (uid, title, date, ver))| format!(
+            r#"<tr id="{uid}_R{i}"><td id="{uid}_C1_R{i}">{title}</td><td id="{uid}_C2_R{i}">Windows 11 Client, version 22H2 and later, Servicing Drivers</td><td id="{uid}_C3_R{i}">Drivers (Other)</td><td id="{uid}_C4_R{i}">{date}</td><td id="{uid}_C5_R{i}">{ver}</td></tr>"#)).collect()
+    }
+
+    /// The real miss: many rows of a newer version made for other PCs hid the update for this one.
+    #[test]
+    fn update_behind_many_foreign_packages_is_found() {
+        let good = "99999999-2222-3333-4444-555555555555";
+        let foreign: Vec<String> = (0..12).map(|i| format!("{i:08}-2222-3333-4444-555555555555")).collect();
+        let mut rows: Vec<(&str, &str, &str, &str)> = foreign.iter().map(|u| (u.as_str(), "Acme Update (9.0.0.0)", "10/1/2026", "9.0.0.0")).collect();
+        rows.push((good, "Acme - MEDIA - 8.0.0.0", "9/1/2026", "n/a"));
+        let search = page(&rows);
+        let fetch = move |url: &str| -> Result<String, String> {
+            if !url.contains("ScopedViewInline") { return Ok(search.clone()); }
+            let id = if url.contains(good) { "pci\\ven_1&amp;dev_2&amp;subsys_3" } else { "pci\\ven_1&amp;dev_2&amp;subsys_other" };
+            Ok(format!(r#"<div id="driverhwIDs"><div><div>{id}</div></div></div></div>"#))
+        };
+        let cab = |id: &str| -> Result<Option<(String, Option<String>)>, String> { Ok(Some((format!("https://x.windowsupdate.com/{id}.cab"), None))) };
+        let d = Device { name: "Acme Audio".into(), class: "Media".into(), manufacturer: "Acme".into(), hardware_ids: vec![r"PCI\VEN_1&DEV_2&SUBSYS_3".into()], driver_version: Some("7.0.0.0".into()), driver_date: Some("2026-01-01".into()), ..Default::default() };
+        let c = lookup_key_with(&d, "k", &fetch, &cab, Instant::now() + Duration::from_secs(30)).unwrap().expect("update found");
+        assert_eq!(c.latest, "8.0.0.0");
+        // Already newer than everything offered: nothing.
+        let cur = Device { driver_version: Some("9.0.0.0".into()), ..d };
+        assert!(lookup_key_with(&cur, "k", &fetch, &cab, Instant::now() + Duration::from_secs(30)).unwrap().is_none());
+    }
+
+    #[test]
+    fn packages_for_a_newer_windows_are_skipped_and_later_ones_kept() {
+        assert!(too_new_for("Windows 11 Client, version 26H1 and later, Servicing Drivers", Some(252)));
+        assert!(!too_new_for("Windows 11 Client, version 25H2 and later, Servicing Drivers", Some(252)));
+        assert!(!too_new_for("Windows 10, Vibranium and later, Servicing Drivers", Some(252)));
+        assert!(!too_new_for("Windows 11 Client, version 26H1 and later", None));
+    }
+
+    #[test]
+    fn generic_ids_never_replace_a_healthy_driver() {
+        let d = Device { hardware_ids: vec!["a\\1&s".into(), "a\\1".into()], compat_ids: vec!["a\\class".into()], driver_version: Some("1.0".into()), ..Default::default() };
+        assert_eq!(match_rank(&d, &["a\\1".into()]), Some(1));
+        assert_eq!(match_rank(&d, &["a\\class".into()]), None);
+        assert_eq!(match_rank(&Device { driver_version: None, ..d }, &["a\\class".into()]), Some(2));
     }
 
     #[test]
@@ -701,7 +836,7 @@ mod tests {
         for c in ["media", "net", "monitor", "hidclass", "diskdrive", "usb", "bluetooth", "system", "firmware"] {
             assert!(s.iter().any(|x| x.0 == c && x.2 == 1), "class {c} not queried");
         }
-        assert!(s.iter().any(|x| x.0 == "weird" && x.1 == 1 && x.2 == 0));
+        assert!(s.iter().any(|x| x.0 == "weird" && x.1 == 1 && x.2 == 1));
     }
 
     #[test]
@@ -721,7 +856,7 @@ mod tests {
         assert!(wanted(&missing) && skip_reason(&missing).is_none());
         let broken = mk("volume", "Acme", r"PCI\VEN_1234&DEV_5678", Some("1.0"), 28);
         assert!(wanted(&broken) && skip_reason(&broken).is_none());
-        let skipped_class = mk("volume", "Acme", r"PCI\VEN_1234&DEV_5678", Some("1.0"), 0);
+        let skipped_class = mk("AudioProcessingObject", "Acme", r"PCI\VEN_1234&DEV_5678", Some("1.0"), 0);
         assert!(!wanted(&skipped_class) && skip_reason(&skipped_class).is_some());
         let inbox = mk("media", "Microsoft", r"PCI\VEN_1234&DEV_5678", Some("1.0"), 0);
         assert!(!wanted(&inbox) && skip_reason(&inbox).is_some());
@@ -748,7 +883,8 @@ mod tests {
             (mk("media", "Acme", r"PCI\VEN_1234&DEV_5678", Some("1.0"), 0), Route::Catalog),
             (mk("media", "Acme", r"PCI\VEN_1234&DEV_5678", None, 0), Route::Catalog),
             (mk("volume", "Acme", r"PCI\VEN_1234&DEV_5678", Some("1.0"), 28), Route::Catalog),
-            (mk("volume", "Acme", r"PCI\VEN_1234&DEV_5678", Some("1.0"), 0), Route::UncoveredClass),
+            (mk("volume", "Acme", r"PCI\VEN_1234&DEV_5678", Some("1.0"), 0), Route::Catalog),
+            (mk("AudioProcessingObject", "Acme", r"SWC\VEN_1234&AID_1", Some("1.0"), 0), Route::BundledWithAudio),
             (mk("media", "Microsoft", r"PCI\VEN_1234&DEV_5678", Some("1.0"), 0), Route::WindowsUpdateOnly),
             (mk("display", "AMD", r"PCI\VEN_1002&DEV_1234", Some("1.0"), 0), Route::Amd),
             (mk("display", "NVIDIA", r"PCI\VEN_10DE&DEV_1234", Some("1.0"), 0), Route::Nvidia),
@@ -790,9 +926,9 @@ mod tests {
             driver_version: None,
             ..Default::default()
         };
-        assert_eq!(query_keys(&d), vec![r"PCI\VEN_8086&DEV_1".to_string(), r"PCI\VEN_8086&CC_0604".to_string()]);
+        assert_eq!(query_keys(&d), vec![r"PCI\VEN_8086&DEV_1".to_string(), r"PCI\VEN_8086&CC_0604".to_string(), r"PCI\VEN_8086&DEV_1&SUBSYS_5".to_string()]);
         let ok = Device { driver_version: Some("1.0".into()), ..d.clone() };
-        assert_eq!(query_keys(&ok).len(), 1);
+        assert_eq!(query_keys(&ok), vec![r"PCI\VEN_8086&DEV_1".to_string(), r"PCI\VEN_8086&DEV_1&SUBSYS_5".to_string()]);
         assert!(search_url(&query_keys(&d)[0]).contains("PCI%5CVEN_8086%26DEV_1"));
     }
 

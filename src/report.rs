@@ -551,6 +551,14 @@ pub fn step(text: &str) {
     emit(&format!("{}   {}", stamp(), text));
 }
 
+/// What the run is waiting for right now; the heartbeat thread shows it, so the line always names the real work.
+pub fn waiting_on(what: &str) {
+    if let Ok(mut c) = CURRENT.lock() {
+        let head = c.split(" | ").next().unwrap_or("").to_string();
+        *c = format!("{head} | waiting on {what}");
+    }
+}
+
 /// Heartbeat for a silent wait, so the console never looks frozen.
 pub fn heartbeat(label: &str) -> String {
     format!("{} still working: {label}", stamp())

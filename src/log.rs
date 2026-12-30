@@ -30,6 +30,19 @@ fn is_reparse_point(p: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Log size at which it is cut, and how much of its newest part stays.
+const LOG_MAX: u64 = 2 * 1024 * 1024;
+const LOG_KEEP: usize = 512 * 1024;
+
+/// Keep the log from growing for ever: only its newest part stays (whole lines).
+fn trim(path: &Path) {
+    if std::fs::metadata(path).map(|m| m.len()).unwrap_or(0) <= LOG_MAX { return; }
+    let Ok(all) = std::fs::read(path) else { return };
+    let from = all.len().saturating_sub(LOG_KEEP);
+    let from = all[from..].iter().position(|b| *b == b'\n').map_or(from, |i| from + i + 1);
+    let _ = std::fs::write(path, &all[from..]);
+}
+
 /// Open (append) the log file, creating parent dirs. Failure is reported on the console only.
 pub fn init(path: &Path) {
     if let Some(dir) = path.parent() {
@@ -40,6 +53,7 @@ pub fn init(path: &Path) {
             return;
         }
     }
+    trim(path);
     match OpenOptions::new().create(true).append(true).open(path) {
         Ok(f) => {
             let mut g = sink().lock().unwrap_or_else(|e| e.into_inner());

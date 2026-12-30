@@ -151,6 +151,7 @@ pub fn check(_devices: &[Device]) -> Result<Vec<Candidate>, String> {
             Err(e) => errs.push(format!("{ap}: {e}")),
         }
     }
+    out.extend(crate::update_center::check());
     crate::log::progress(&format!("  GIGABYTE components: finished, {} candidate(s)", out.len()));
     if !errs.is_empty() { crate::provider::note_incomplete(format!("GIGABYTE modules not checked: {}", errs.join("; "))); }
     Ok(out)
