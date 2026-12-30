@@ -106,9 +106,6 @@ pub fn apply_settings() -> Vec<String> {
 
 /// Open AMD Software ready to use. Err with the reason when missing / unsigned / not opening.
 pub fn launch() -> Result<(), String> {
-    if crate::install_guard::reboot_pending() {
-        return Err("reboot pending: AMD Software not launched; reboot first".into());
-    }
     let exe = find_exe().ok_or_else(|| match crate::amd_gpu::installed_adrenalin() {
         Some(v) => format!("AMD Software {v} is registered but RadeonSoftware.exe is not on disk (checked CNext folders): reinstall AMD Software"),
         None => "AMD Software not installed".to_string(),
@@ -117,9 +114,24 @@ pub fn launch() -> Result<(), String> {
     if !signer.contains(AMD_SIGNER) {
         return Err(format!("refusing to launch {}: signer is '{signer}'", exe.display()));
     }
-    crate::gcc_launch::launch_verified(&exe, WINDOW_HINT)?;
+    crate::gcc_launch::launch_stable(&exe, WINDOW_HINT, std::time::Duration::from_secs(4))?;
     crate::log::info(&format!("AMD Software started: {} (installed={})", exe.display(), crate::amd_gpu::installed_adrenalin().unwrap_or_default()));
     Ok(())
+}
+
+/// Bring the AMD windows to the main screen.
+pub fn show_amd_software() -> usize { find_exe().map_or(0, |e| crate::gcc_launch::show_on_main_screen(&e, WINDOW_HINT)) }
+pub fn show_ryzen_master() -> usize { crate::ryzen_master::exe_path().map_or(0, |e| crate::gcc_launch::show_on_main_screen(&e, "")) }
+
+/// Open AMD Ryzen Master (its own window; it asks Windows for elevation itself).
+pub fn launch_ryzen_master() -> Result<(), String> {
+    let exe = crate::ryzen_master::exe_path().ok_or("AMD Ryzen Master not installed")?;
+    let signer = crate::gcc_pkg::verify_gigabyte_signer(&exe).map_err(|e| format!("refusing to launch {}: signature check failed ({e})", exe.display()))?;
+    if !signer.contains(AMD_SIGNER) {
+        return Err(format!("refusing to launch {}: signer is '{signer}'", exe.display()));
+    }
+    // No title hint: only a window of the program itself counts. It needs ~8 s to load or to give up.
+    crate::gcc_launch::launch_stable(&exe, "", std::time::Duration::from_secs(14))
 }
 
 #[cfg(test)]

@@ -340,16 +340,123 @@ pub fn launch_verified(exe: &Path, hint: &str) -> Result<(), String> {
             WindowState::Ready => return Ok(()),
             WindowState::ErrorDialog => last = format!("attempt {attempt}: error dialog shown by {}", exe.display()),
             WindowState::Pending => {
-                // GCC normally lives in the tray without any window: a live process and no error dialog is a clean start.
+                // Running in the tray without a window is not "open": starting it again makes it show its window.
                 if process_running(exe) {
-                    crate::log::info(&format!("{} is running (tray, no window): counted as open", exe.display()));
-                    return Ok(());
+                    start_detached(exe)?;
+                    if wait_for_window(exe, hint, WINDOW_WAIT) == WindowState::Ready { return Ok(()); }
+                    last = format!("attempt {attempt}: running in the tray but no window appeared");
+                } else {
+                    last = format!("attempt {attempt}: no window within {}s", WINDOW_WAIT.as_secs())
                 }
-                last = format!("attempt {attempt}: no window within {}s", WINDOW_WAIT.as_secs())
             }
         }
     }
     Err(format!("{} did not open cleanly after relaunch ({last}); reinstall needed", exe.display()))
+}
+
+/// True when the app shows a live window right now.
+pub fn is_open(exe: &Path, hint: &str) -> bool {
+    classify(&instance_windows(exe, hint)) == WindowState::Ready
+}
+
+/// Open `exe` and make sure it stays open: some apps show a window and exit seconds later on their first start
+/// (AMD Ryzen Master while its kernel driver loads). Relaunched up to `tries` times. `check`/`open`/`wait` injected for tests.
+fn open_and_hold(tries: u32, open: &dyn Fn() -> Result<(), String>, check: &dyn Fn() -> bool, wait: &dyn Fn()) -> Result<(), String> {
+    let mut last = String::new();
+    for t in 1..=tries {
+        match open() {
+            Ok(()) => {
+                wait();
+                if check() { return Ok(()); }
+                last = "its window closed again by itself".into();
+            }
+            Err(e) => last = e,
+        }
+        crate::log::info(&format!("app start {t} of {tries} did not hold: {last}"));
+    }
+    Err(format!("{last} ({tries} starts tried)"))
+}
+
+pub fn launch_stable(exe: &Path, hint: &str, settle: Duration) -> Result<(), String> {
+    open_and_hold(4, &|| launch_verified(exe, hint), &|| is_open(exe, hint), &|| std::thread::sleep(settle))
+}
+
+/// Where a window of size `w`x`h` goes on the main screen's work area (left, top, right, bottom): centred, never
+/// larger than the screen and never partly outside it.
+fn main_screen_rect(work: (i32, i32, i32, i32), w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let (sw, sh) = (work.2 - work.0, work.3 - work.1);
+    let (w, h) = (w.clamp(200, sw.max(200)), h.clamp(150, sh.max(150)));
+    (work.0 + (sw - w).max(0) / 2, work.1 + (sh - h).max(0) / 2, w, h)
+}
+
+/// Put the app's visible windows on the main screen, un-minimised and in front. Windows that are already there are
+/// only brought forward. Returns how many windows are NOT on the main screen afterwards (0 = all fine).
+pub fn show_on_main_screen(exe: &Path, hint: &str) -> usize {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    unsafe extern "system" fn collect(hwnd: HWND, lp: LPARAM) -> BOOL {
+        (*(lp.0 as *mut Vec<HWND>)).push(hwnd);
+        BOOL(1)
+    }
+    let Some(dir) = exe.parent() else { return 0 };
+    let mut off = 0;
+    unsafe {
+        // Real pixels: with scaled screens an unaware program gets translated coordinates and its moves go nowhere.
+        use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+        let old = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let mut all: Vec<HWND> = Vec::new();
+        let _ = EnumWindows(Some(collect), LPARAM(&mut all as *mut _ as isize));
+        let main = MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+        let mut mi = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        if !GetMonitorInfoW(main, &mut mi).as_bool() { return 0; }
+        let work = (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom);
+        for h in all {
+            let mut buf = [0u16; 512];
+            let n = GetWindowTextW(h, &mut buf).max(0) as usize;
+            let title = String::from_utf16_lossy(&buf[..n]);
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            // Untitled helpers and overlays keep their place.
+            if !IsWindowVisible(h).as_bool() || title.is_empty() || title.to_ascii_lowercase().contains("overlay") { continue; }
+            if !(matches_hint(&title, hint) || pid_runs_under(pid, dir)) { continue; }
+            if IsIconic(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
+            if MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != main {
+                let was_max = IsZoomed(h).as_bool();
+                if was_max { let _ = ShowWindow(h, SW_RESTORE); }
+                // Checked after every try: some apps put themselves back or resize on arrival.
+                for _ in 0..6 {
+                    if MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == main { break; }
+                    let mut r = RECT::default();
+                    if GetWindowRect(h, &mut r).is_err() { break; }
+                    let (x, y, w, hh) = main_screen_rect(work, r.right - r.left, r.bottom - r.top);
+                    let _ = SetWindowPos(h, None, x, y, w, hh, SWP_NOZORDER | SWP_NOACTIVATE);
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                if was_max { let _ = ShowWindow(h, SW_MAXIMIZE); }
+                if MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != main { off += 1; }
+            }
+            // Topmost for a moment, then normal: comes to the front without needing the foreground right.
+            let _ = SetWindowPos(h, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            let _ = SetWindowPos(h, Some(HWND_NOTOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            let _ = SetForegroundWindow(h);
+        }
+        if !old.is_invalid() { let _ = SetThreadDpiAwarenessContext(old); }
+    }
+    off
+}
+
+/// `show_on_main_screen` for GIGABYTE Control Center.
+pub fn show_gcc() -> usize { find_gcc_exe().map_or(0, |e| show_on_main_screen(&e, GCC_WINDOW_TITLE)) }
+
+/// End every GCC process so a fresh start loads newly installed modules.
+pub fn stop_gcc() {
+    for n in ["GCC.exe", "LaunchGCC.exe"] {
+        let _ = std::process::Command::new(crate::installer::sys32("taskkill.exe")).args(["/F", "/IM", n]).output();
+    }
+    std::thread::sleep(Duration::from_secs(2));
 }
 
 /// Reason text when no GCC exe exists. A registry version without files = a broken install that must be reinstalled.
@@ -364,14 +471,11 @@ fn missing_message(registered_version: Option<&str>) -> String {
 }
 
 /// Open GIGABYTE Control Center, ready to use. Err with the reason when it cannot be found, started or verified.
-/// Skipped with Err while a reboot is pending, so a broken app is never opened.
+/// Opened even while a restart is pending: a pending restart does not stop the installed version from running.
 pub fn launch_gcc() -> Result<(), String> {
-    if crate::install_guard::reboot_pending() {
-        return Err("reboot pending: GIGABYTE Control Center not launched; reboot first".to_string());
-    }
     let exe = find_gcc_exe().ok_or_else(|| missing_message(gcc_detect::detect().map(|g| g.version).as_deref()))?;
     gate_signer(&exe)?;
-    launch_verified(&exe, GCC_WINDOW_TITLE)
+    launch_stable(&exe, GCC_WINDOW_TITLE, Duration::from_secs(4))
 }
 
 /// Refuse unless `exe` is Authenticode-signed by GIGABYTE (exact publisher name). Runs before any start.
@@ -387,6 +491,26 @@ fn gate_signer(exe: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_goes_fully_onto_the_main_screen() {
+        let work = (0, 0, 3840, 2088);
+        assert_eq!(main_screen_rect(work, 1920, 1088), (960, 500, 1920, 1088));
+        assert_eq!(main_screen_rect(work, 9000, 9000), (0, 0, 3840, 2088));
+        let (x, y, w, h) = main_screen_rect((-1920, 40, 0, 1080), 800, 600);
+        assert!(x >= -1920 && x + w <= 0 && y >= 40 && y + h <= 1080);
+    }
+
+    #[test]
+    fn app_that_closes_itself_is_started_again() {
+        // Real case 2026-12-30: Ryzen Master showed "Loading...", exited after 8 s, stayed open on a later start.
+        let starts = std::cell::Cell::new(0);
+        let open = || { starts.set(starts.get() + 1); Ok(()) };
+        assert_eq!(open_and_hold(4, &open, &|| starts.get() == 3, &|| ()), Ok(()));
+        assert_eq!(starts.get(), 3);
+        assert!(open_and_hold(2, &open, &|| false, &|| ()).unwrap_err().contains("closed again"));
+        assert!(open_and_hold(2, &|| Err("missing".into()), &|| true, &|| ()).unwrap_err().contains("missing"));
+    }
 
     #[test]
     fn hyphenated_gigabyte_signer_is_allowed_but_lookalike_is_not() {

@@ -102,10 +102,69 @@ param(
     [switch]$AllowFormat,
     [switch]$UseUsb,
     [switch]$QFlash,
-    [switch]$DryRun
+    [switch]$DryRun,
+    # Rehearsal: the BIOS that is already installed goes through every step (download, checksums, all @BIOS
+    # screens) and Cancel is pressed on the last page. Nothing is flashed, the PC is not restarted.
+    [switch]$Rehearse,
+    # Only report whether a newer BIOS exists (one BIOSCHECK line, used by DriverForge). Changes nothing.
+    [switch]$Check,
+    # Internal: set by the script itself for the task that does the work.
+    [switch]$Worker,
+    [string]$RunId
 )
 
 $ErrorActionPreference = 'Stop'
+if ($Rehearse) { $DryRun = $true }
+# Started from PowerShell 7, Windows PowerShell inherits the wrong module folders and loses Get-FileHash,
+# scheduled tasks and signature checks: always use its own.
+if ($PSVersionTable.PSEdition -ne 'Core') {
+    $env:PSModulePath = [Environment]::GetEnvironmentVariable('ProgramFiles') + '\WindowsPowerShell\Modules;' + $env:SystemRoot + '\System32\WindowsPowerShell\v1.0\Modules'
+}
+$BiosRunDir = 'F:\backup\driverforge\bios'
+if (-not $RunId) { $RunId = (Get-Date -Format 'yyyyMMdd-HHmmss') + '-' + $PID }
+$BiosRunLog = Join-Path $BiosRunDir ('updatebios-' + $RunId + '.log')
+$BiosCancel = Join-Path $BiosRunDir ('updatebios-' + $RunId + '.cancel')
+
+# Works from any window. The update itself runs as a separate Windows task with administrator rights, so closing
+# this window (or the program that started it) can never interrupt a flash. This window only shows the progress.
+if (-not $Worker -and -not $Check) {
+    $isAdmin = (New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    $sw = @(foreach ($k in $PSBoundParameters.Keys) { if ($k -eq 'RunId') { continue }; $v = $PSBoundParameters[$k]; if ($v -is [switch]) { if ($v) { '-' + $k } } else { '-' + $k; '"' + $v + '"' } }) -join ' '
+    [IO.Directory]::CreateDirectory($BiosRunDir) | Out-Null
+    if (-not $isAdmin -or $PSVersionTable.PSEdition -eq 'Core') {
+        try { Start-Process powershell.exe -Verb RunAs -WindowStyle Hidden -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -RunId ' + $RunId + ' ' + $sw) }
+        catch { Write-Host 'Administrator rights were declined. Nothing was changed.'; exit 3 }
+    } else {
+        $cmd = '& ''' + $PSCommandPath + ''' -Worker -RunId ' + $RunId + ' ' + $sw + '; [IO.File]::AppendAllText(''' + $BiosRunLog + ''', (''EXIT '' + $LASTEXITCODE)); Unregister-ScheduledTask -TaskName DriverForge-BIOS-Update -TaskPath \DriverForge\ -Confirm:$false'
+        $enc = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($cmd))
+        $act = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -EncodedCommand ' + $enc)
+        $pri = New-ScheduledTaskPrincipal -UserId ([Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest
+        $set = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew -Priority 4
+        $old = Get-ScheduledTask -TaskName 'DriverForge-BIOS-Update' -TaskPath '\DriverForge\' -ErrorAction SilentlyContinue
+        if ($old -and $old.State -eq 'Running') { [IO.File]::AppendAllText($BiosRunLog, "updatebios is already running. Leave it alone and do not switch the PC off.`r`nEXIT 5") }
+        else {
+            Register-ScheduledTask -TaskName 'DriverForge-BIOS-Update' -TaskPath '\DriverForge\' -Action $act -Principal $pri -Settings $set -Force | Out-Null
+            Start-ScheduledTask -TaskName 'DriverForge-BIOS-Update' -TaskPath '\DriverForge\'
+        }
+        if ($PSBoundParameters.ContainsKey('RunId')) { exit 0 }
+    }
+    $code = $null; $shown = 0; $t0 = Get-Date
+    try {
+        while ($null -eq $code) {
+            Start-Sleep -Milliseconds 700
+            $all = @(if (Test-Path -LiteralPath $BiosRunLog) { Get-Content -LiteralPath $BiosRunLog -ErrorAction SilentlyContinue })
+            while ($shown -lt $all.Count) {
+                $l = $all[$shown]; $shown++
+                if ($l -match '^EXIT (-?\d*)$') { $code = [int]('0' + $Matches[1]).Replace('0-', '-') } else { Write-Host $l }
+            }
+            if ($shown -eq 0 -and ((Get-Date) - $t0).TotalSeconds -gt 90) { Write-Host 'The update task did not start. Nothing was changed.'; $code = 1 }
+        }
+    } finally {
+        # Ctrl+C or a closed window: asks the task to stop, which it does only as long as the flash has not started.
+        if ($null -eq $code) { [IO.File]::WriteAllText($BiosCancel, 'cancel') }
+    }
+    exit $code
+}
 
 # Get-FileHash can be missing when this script is started from another shell
 # whose module path does not load Microsoft.PowerShell.Utility (seen 2026-12-08
@@ -151,7 +210,19 @@ $TempMarkerText = 'DriverForge temporary BIOS update drive. Created by Update-BI
 
 function Write-BiosLog { param([string]$Text)
     $line = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') + ' ' + $Text
+    if ($Check) { return }
     Write-Host $line
+    try { [IO.Directory]::CreateDirectory((Split-Path $BiosRunLog)) | Out-Null; [IO.File]::AppendAllText($BiosRunLog, $line + "`r`n") } catch { }
+}
+
+# No silent death: any unexpected error is written to the log, and before the flash nothing is left behind.
+trap {
+    Write-BiosLog ('ERROR (line ' + $_.InvocationInfo.ScriptLineNumber + '): ' + $_.Exception.Message + '. Nothing more was done.')
+    if ($StageFile -and -not (Test-Path -LiteralPath $PendingFlashFile)) {
+        Remove-Item -LiteralPath $StageFile -Force -ErrorAction SilentlyContinue
+        if (Get-Command Restore-GigabyteDriver -ErrorAction SilentlyContinue) { Restore-GigabyteDriver }
+    }
+    exit 1
 }
 
 # Box 5: after a restart, compare the live BIOS version with the version the
@@ -217,7 +288,7 @@ function Get-BiosVersionParts {
 function Compare-BiosVersion {
     # 1 if A is newer than B, -1 if older, 0 if equal, $null if either
     # version cannot be parsed. Comparison order: letter prefix, then
-    # number, then suffix letter. So FB2e > FB1 > FBb > FA9, and any
+    # number, then suffix letter (none = final = newest). So FB2 > FB2e > FB1 > FBb > FA9, and any
     # FB version is newer than any F version (rev 1.1 vs rev 1.0).
     param([string]$A, [string]$B)
     $pa = Get-BiosVersionParts $A
@@ -227,8 +298,11 @@ function Compare-BiosVersion {
     if ($pa.Prefix -lt $pb.Prefix) { return -1 }
     if ($pa.Number -gt $pb.Number) { return 1 }
     if ($pa.Number -lt $pb.Number) { return -1 }
-    if ($pa.Suffix -gt $pb.Suffix) { return 1 }
-    if ($pa.Suffix -lt $pb.Suffix) { return -1 }
+    # No suffix = final release, newer than every lettered beta (FB2a..FB2e, then FB2).
+    $sa = if ($pa.Suffix) { [int][char]$pa.Suffix } else { 999 }
+    $sb = if ($pb.Suffix) { [int][char]$pb.Suffix } else { 999 }
+    if ($sa -gt $sb) { return 1 }
+    if ($sa -lt $sb) { return -1 }
     return 0
 }
 
@@ -313,7 +387,8 @@ function Invoke-BiosLiveCheck {
             $json = $null
             if (Test-Path -LiteralPath $cacheFile) {
                 $ci = Get-Item -LiteralPath $cacheFile
-                if (((Get-Date) - $ci.LastWriteTime).TotalHours -lt 6) { $json = Get-Content -LiteralPath $cacheFile -Raw }
+                # Before a flash the page is always read fresh; a plain check may reuse a 1 hour old answer.
+                if ($Check -and ((Get-Date) - $ci.LastWriteTime).TotalHours -lt 1) { $json = Get-Content -LiteralPath $cacheFile -Raw }
             }
             if (-not $json) {
                 $json = & $node $helper $SupportPageAlt $SupportPage 2>$null | Select-Object -Last 1
@@ -321,6 +396,13 @@ function Invoke-BiosLiveCheck {
             }
             $res = $json | ConvertFrom-Json
             $fam = @($res.versions | Where-Object { $_.version -match '^F[A-Z]\d' })
+            # Two independent signs must name the same newest BIOS: GIGABYTE's page order and the version number order.
+            $best = $null
+            foreach ($e in $fam) { if (-not $best -or (Test-NewerVersion -Candidate $e.version -Current $best.version)) { $best = $e } }
+            if ($res.ok -and $fam.Count -gt 0 -and $best.version -ne $fam[0].version) {
+                $result.RouteLog += ('browser: page order says ' + $fam[0].version + ', version order says ' + $best.version + ' - unclear, so not used')
+                return $result
+            }
             if ($res.ok -and $fam.Count -gt 0) {
                 $result.Status = 'ok'
                 $result.Entries = $fam
@@ -362,6 +444,44 @@ function Invoke-BiosLiveCheck {
     return $result
 }
 
+# GIGABYTE's hardware access driver. When its service is disabled @BIOS cannot load FBIOS.dll and never reads the
+# board. It is switched on only for the update; the previous setting is put back afterwards.
+$script:DriverWas = $null
+function Enable-GigabyteDriver {
+    $k = 'HKLM:\SYSTEM\CurrentControlSet\Services\gdrv3'
+    if (-not (Test-Path -LiteralPath $k)) { return }
+    $st = [int](Get-ItemProperty -LiteralPath $k).Start
+    if ($st -ne 4) { return }
+    & sc.exe config gdrv3 start= demand | Out-Null
+    if ($LASTEXITCODE -ne 0) { Write-BiosLog 'WARNING: the GIGABYTE driver gdrv3 could not be enabled.'; return }
+    $script:DriverWas = $st
+    Write-BiosLog 'GIGABYTE driver gdrv3 was disabled: enabled for this update only.'
+}
+function Restore-GigabyteDriver {
+    if ($null -eq $script:DriverWas) { return }
+    & sc.exe config gdrv3 start= disabled | Out-Null
+    & sc.exe stop gdrv3 2>$null | Out-Null
+    Write-BiosLog 'GIGABYTE driver gdrv3 set back to disabled.'
+    $script:DriverWas = $null
+}
+
+function Test-PublishedAfterInstalled {
+    # A file uploaded before the installed BIOS was built is never an update, whatever its name says.
+    param([string]$Url, [datetime]$Installed, [int]$Attempt = 1)
+    try {
+        $r = Invoke-WebRequest -Uri $Url -Method Head -UseBasicParsing -TimeoutSec 20 -Headers @{ 'User-Agent' = 'Mozilla/5.0' }
+        return ([datetime](@($r.Headers['Last-Modified'])[0])).Date -ge $Installed.Date
+    } catch { if ($Attempt -lt 4) { Start-Sleep -Seconds 8; return (Test-PublishedAfterInstalled -Url $Url -Installed $Installed -Attempt ($Attempt + 1)) }; return $false }
+}
+
+function Test-SavedBios {
+    # True when the recorded file already is this exact version and still matches GIGABYTE's checksum: no new download.
+    param($Entry, $Record)
+    if ($Record.latest_version -ne $Entry.version -or -not (Test-Path -LiteralPath $Record.source_file)) { return $false }
+    if ((Get-Item -LiteralPath $Record.source_file).Length -ne 33554432) { return $false }
+    return ((Get-BiosFileChecksum -Path $Record.source_file) -eq $Entry.checksum.ToUpper() -and (Get-FileHash -Algorithm SHA256 $Record.source_file).Hash -eq $Record.file_sha256)
+}
+
 function Save-OnlineBios {
     # Downloads a BIOS zip found by the online check, extracts it and accepts
     # the file ONLY if: name = <prefix>.<version>, size = 33,554,432 bytes, and
@@ -376,9 +496,15 @@ function Save-OnlineBios {
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $zip = Join-Path $dir (Split-Path $Entry.url -Leaf)
     Write-BiosLog ('Downloading ' + $ver + ' from ' + $Entry.url)
-    try {
+    $got = $false
+    for ($n = 1; $n -le 8 -and -not $got; $n++) { try {
         Invoke-WebRequest -Uri $Entry.url -OutFile $zip -UseBasicParsing -TimeoutSec 600 -Headers @{ 'User-Agent' = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0 Safari/537.36' }
-    } catch { Write-BiosLog ('Download FAILED: ' + $_.Exception.Message); return $false }
+        $got = $true
+    } catch {
+        Write-BiosLog ('Download try ' + $n + ' of 8 failed: ' + $_.Exception.Message)
+        if ($n -lt 8) { Start-Sleep -Seconds 15 }
+    } }
+    if (-not $got) { Write-BiosLog 'Download FAILED.'; return $false }
     $ex = Join-Path $dir 'extracted'
     if (Test-Path $ex) { Remove-Item $ex -Recurse -Force }
     try { Expand-Archive -Path $zip -DestinationPath $ex -Force } catch { Write-BiosLog ('Unzip FAILED: ' + $_.Exception.Message); return $false }
@@ -500,6 +626,32 @@ Write-BiosLog '=== Update-BIOS started ==='
 if ($WhatIf) { Write-BiosLog 'MODE: -WhatIf (validate and report only; no drive, no copy, no task, no reboot)' }
 Write-BiosLog ("Board: " + $BoardProduct + " rev " + $BoardRevision + " | Latest BIOS: determined at run time from the recorded latest (see guard below).")
 
+if ($Check) {
+    # One line for DriverForge. ok=1 only when GIGABYTE's own page for this exact board answered.
+    $cur = (Get-CimInstance Win32_BIOS); $bd = Get-CimInstance Win32_BaseBoard; $v = $cur.SMBIOSBIOSVersion
+    if ($bd.Product -ne $BoardProduct -or $bd.Manufacturer -notmatch 'Gigabyte' -or $v -notmatch '^F[A-Z]\d') { 'BIOSCHECK ok=0 reason=other-board'; exit 0 }
+    $lc = Invoke-BiosLiveCheck -RecordLatest $v
+    if ($lc.Status -ne 'ok' -or $lc.Entries.Count -eq 0) { 'BIOSCHECK ok=0 reason=page-not-readable'; exit 0 }
+    $e = $lc.Entries[0]; $upd = 0
+    if ((Test-NewerVersion -Candidate $e.version -Current $v) -and $e.checksum -and (Test-PublishedAfterInstalled -Url $e.url -Installed $cur.ReleaseDate)) { $upd = 1 }
+    'BIOSCHECK ok=1 installed=' + $v + ' latest=' + $e.version + ' update=' + $upd + ' checksum=' + $e.checksum
+    exit 0
+}
+
+# Never two runs at once, and never touch a flash that is already running (stopping it would brick the board).
+$script:RunMutex = New-Object Threading.Mutex($false, 'Global\DriverForge-UpdateBIOS')
+$gotMutex = $false
+try { $gotMutex = $script:RunMutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $gotMutex = $true }
+if (-not $gotMutex) { Write-BiosLog 'updatebios is already running. Leave it alone and do not switch the PC off.'; exit 5 }
+if (Test-Path -LiteralPath $PendingFlashFile) {
+    $q = $null; try { $q = [datetime]((Get-Content -LiteralPath $PendingFlashFile -Raw | ConvertFrom-Json).QueuedAt) } catch { }
+    if ($q -and $q -gt (Get-CimInstance Win32_OperatingSystem).LastBootUpTime) {
+        if (Get-Process -Name FlashBios -ErrorAction SilentlyContinue) { Write-BiosLog 'A BIOS flash is running right now. Do not switch the PC off; it restarts by itself.' }
+        else { Write-BiosLog 'The BIOS was already flashed in this Windows session. Restart the PC to start the new BIOS.' }
+        exit 5
+    }
+}
+
 # --- 1. Admin check ---
 $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -522,6 +674,17 @@ if ($flashOutcome -eq 'failed') { exit 4 }
 # site. The script NEVER hardcodes a target version and NEVER guesses one.
 
 # --- 2a. Load the recorded latest BIOS (the source of truth). ---
+if (-not (Test-Path -LiteralPath $BiosRecordFile)) {
+    # First run or record folder lost: start from the installed version. The online
+    # check below replaces it with a downloaded, checksum-verified newer BIOS if one exists.
+    $cur0 = (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion
+    New-Item -ItemType Directory -Force -Path (Split-Path $BiosRecordFile -Parent) | Out-Null
+    @{ board = $BoardProduct; board_revision = $BoardRevision; bios_family = ($cur0 -replace '^(F[A-Z]).*', '$1'); filename_prefix = $FilenamePrefix
+       latest_version = $cur0; latest_checksum = 'none'; filename = ($FilenamePrefix + '.' + $cur0); file_size = 33554432; file_sha256 = 'none'
+       source_file = (Join-Path $BiosLogDir ('online\' + $cur0 + '\' + $FilenamePrefix + '.' + $cur0)); checked_date = (Get-Date -Format 'yyyy-MM-dd')
+       check_method = 'bootstrap: installed version' } | ConvertTo-Json | Set-Content -LiteralPath $BiosRecordFile -Encoding UTF8
+    Write-BiosLog ('Recorded-latest file was missing: started a new one from the installed BIOS ' + $cur0 + '.')
+}
 $record = Get-LatestBiosRecord -Path $BiosRecordFile
 if (-not $record) {
     Write-BiosLog 'The script cannot establish with confidence the latest BIOS. Aborting.'
@@ -557,16 +720,26 @@ Write-BiosLog 'Note: SMBIOS does not expose the PCB revision (it reports "Defaul
 # Reads Gigabyte's support page with the installed browser. If a newer BIOS
 # than the record is listed, it is downloaded, verified against Gigabyte's
 # published checksum, and becomes the new record - with no help from the user.
-$live = Invoke-BiosLiveCheck -RecordLatest $record.latest_version
-foreach ($line in $live.RouteLog) { Write-BiosLog ('Online check: ' + $line) }
+for ($try = 1; $try -le 6; $try++) {
+    $live = Invoke-BiosLiveCheck -RecordLatest $record.latest_version
+    foreach ($line in $live.RouteLog) { Write-BiosLog ('Online check: ' + $line) }
+    if ($live.Status -eq 'ok') { break }
+    if ($try -lt 6) { Write-BiosLog ('Online check try ' + $try + ' of 6 failed, trying again.'); Start-Sleep -Seconds 15 }
+}
 if ($live.Status -eq 'ok') {
     $target = $null
     if ($live.NewerThanRecord -ne '') {
         Write-BiosLog ('Online check: newer BIOS on Gigabyte''s site: ' + $live.NewerThanRecord + ' (record has ' + $record.latest_version + '). Fetching it.')
         $target = $live.Entries | Where-Object { $_.version -eq $live.NewerThanRecord } | Select-Object -First 1
-    } elseif ($live.PageLatest -eq $record.latest_version -and -not (Test-Path $record.source_file)) {
+    } elseif ($live.PageLatest -eq $record.latest_version -and $record.latest_version -ne (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion -and -not (Test-Path $record.source_file)) {
         Write-BiosLog ('Online check: recorded BIOS file is missing on disk - fetching ' + $record.latest_version + ' again.')
         $target = $live.Entries[0]
+    }
+    if ($Rehearse) {
+        $liveNow = (Get-CimInstance Win32_BIOS).SMBIOSBIOSVersion
+        $target = $live.Entries | Where-Object { $_.version -eq $liveNow } | Select-Object -First 1
+        if (-not $target) { Write-BiosLog ('REHEARSAL not possible: ' + $liveNow + ' is not on the support page.'); exit 1 }
+        if ($live.PageLatest -ne $liveNow) { Write-BiosLog 'A newer BIOS exists: run updatebios (with -DryRun to rehearse it).'; exit 1 }
     }
     if ($target -and $WhatIf) {
         Write-BiosLog ('WHAT-IF: newer BIOS ' + $target.version + ' listed online. Download skipped (-WhatIf).')
@@ -574,7 +747,7 @@ if ($live.Status -eq 'ok') {
         $target = $null
     }
     if ($target) {
-        if (-not (Save-OnlineBios -Entry $target -RecordPath $BiosRecordFile)) {
+        if (-not (Test-SavedBios -Entry $target -Record $record) -and -not (Save-OnlineBios -Entry $target -RecordPath $BiosRecordFile)) {
             Write-BiosLog 'ABORT: the newest BIOS could not be downloaded and verified. Nothing was changed.'
             exit 1
         }
@@ -605,7 +778,7 @@ if (-not (Get-BiosVersionParts $current)) {
     Write-BiosLog 'Refusing to flash anything when the version cannot be compared. Aborting.'
     exit 1
 }
-if ($current -eq $ExpectedVersion) {
+if ($current -eq $ExpectedVersion -and -not $Rehearse) {
     Write-BiosLog ('No BIOS update available - your BIOS ' + $current + ' is already the latest. Nothing was changed.')
     exit 0
 }
@@ -652,7 +825,19 @@ if ($recordAgeDays -gt $FreshnessDays -and -not $confirmedOnline) {
     Write-BiosLog ('Support page: ' + $SupportPage)
     exit 1
 }
-Write-BiosLog ('BIOS update available: ' + $current + ' -> ' + $ExpectedVersion + '. Proceeding.')
+# Nothing is flashed unless GIGABYTE's own page for this board confirmed this exact version during this run.
+if (-not $confirmedOnline) {
+    Write-BiosLog 'STOP: GIGABYTE''s support page could not confirm the newest BIOS right now. Nothing was changed. Run updatebios again later.'
+    exit 1
+}
+$pageEntry = $live.Entries | Where-Object { $_.version -eq $ExpectedVersion } | Select-Object -First 1
+if (-not $pageEntry -or $pageEntry.checksum -ne $ExpectedChecksum) { Write-BiosLog 'STOP: the checksum on GIGABYTE''s page differs from the prepared file. Nothing was changed.'; exit 1 }
+if (-not (Test-PublishedAfterInstalled -Url $pageEntry.url -Installed $bios.ReleaseDate)) {
+    Write-BiosLog ('STOP: ' + $ExpectedVersion + ' was published before the installed BIOS was built, so it is not an update. Nothing was changed.')
+    exit 1
+}
+if ($Rehearse) { Write-BiosLog ('REHEARSAL with the installed version ' + $current + '. Nothing will be flashed.') }
+else { Write-BiosLog ('BIOS update available: ' + $current + ' -> ' + $ExpectedVersion + '. Proceeding.') }
 
 # --- 3. Source file verification ---
 # The file must match the record EXACTLY, in four independent ways: the
@@ -762,6 +947,7 @@ if (-not $QFlash) {
             expected_version = $ExpectedVersion; from_version = $current; expected_hash = $ExpectedHash
             latest_checksum = $ExpectedChecksum; record_file = $BiosRecordFile; record_checked = $RecordedLatestDate
             update_drive = $null; desktop_copy = $StageFile; bitlocker_suspended = @($script:BlSuspended)
+            gdrv3_restore_disabled = ($null -ne $script:DriverWas)
             notify_user = ($env:USERDOMAIN + '\' + $env:USERNAME)
         }
         $exp | ConvertTo-Json -Depth 3 | Out-File -FilePath (Join-Path $BiosLogDir 'expected.json') -Encoding ascii
@@ -771,12 +957,54 @@ if (-not $QFlash) {
         $pri = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
         Register-ScheduledTask -TaskName 'DriverForge-BIOS-Verify' -TaskPath '\DriverForge\' -Action $act -Trigger $trg -Principal $pri -Description 'One-time post-reboot BIOS verification.' -Force | Out-Null
         Write-BiosLog 'Queued state + startup verify task (\DriverForge\DriverForge-BIOS-Verify).'
+        # Come back to Windows, not to another bootable disk (Ventoy sticks are attached): Windows first, and next.
+        & bcdedit.exe /set '{fwbootmgr}' displayorder '{bootmgr}' /addfirst | Out-Null
+        $r1 = $LASTEXITCODE
+        # The one-time entry needs the real id of the first entry, which is Windows Boot Manager now.
+        $first = [regex]::Match((& bcdedit.exe /enum '{fwbootmgr}' | Out-String), 'displayorder\s+(\{[^}]+\})').Groups[1].Value
+        if ($first) { & bcdedit.exe /set '{fwbootmgr}' bootsequence $first | Out-Null }
+        Write-BiosLog ('Next start goes to Windows: boot order ' + $(if ($r1 -eq 0) { 'OK' } else { 'not changed' }) + ', next boot ' + $(if ($first -and $LASTEXITCODE -eq 0) { 'OK' } else { 'not set' }) + '.')
     }
     $atLog = { param($t) Write-BiosLog $t }
     if ($DryRun) { Write-BiosLog 'DRY RUN: the @BIOS screens are driven up to the WARNING page, then Cancel. Nothing is flashed.' }
-    $flash = Invoke-AtBiosFlash -FilePath $StageFile -ExpectedBoard $BoardProduct -CurrentVersion $current -Log $atLog -BeforeFlash { Register-BiosFlashState } -DryRun:$DryRun
+    # Tools that talk to the same board chips are closed first; they are opened again by drivers.
+    foreach ($n in 'GCC', 'AMD Ryzen Master') { Get-Process -Name $n -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue }
+    Enable-GigabyteDriver
+    if (-not $DryRun) { Write-BiosLog ('Flashing ' + $current + ' -> ' + $ExpectedVersion + ' in 15 seconds. The PC restarts by itself. Save your work, do not switch it off. Ctrl+C stops it now.')
+        for ($s = 0; $s -lt 15; $s++) { Start-Sleep -Seconds 1; if (Test-Path -LiteralPath $BiosCancel) { break } }
+    }
+    # Everything before the final OK is safe to repeat: a window in the way or a slow start gets two more tries.
+    for ($try = 1; $try -le 3; $try++) {
+        if (Test-Path -LiteralPath $BiosCancel) { $flash = @{ Result = 'abort'; Reason = 'stopped by you' }; break }
+        $flash = Invoke-AtBiosFlash -FilePath $StageFile -ExpectedBoard $BoardProduct -CurrentVersion $current -Log $atLog -BeforeFlash { if (Test-Path -LiteralPath $BiosCancel) { throw 'stopped by you' }; Register-BiosFlashState } -DryRun:$DryRun
+        if ($flash.Result -ne 'abort') { break }
+        # The final OK was never pressed: take back what was queued for it.
+        Remove-Item -LiteralPath $PendingFlashFile -Force -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName 'DriverForge-BIOS-Verify' -TaskPath '\DriverForge\' -Confirm:$false -ErrorAction SilentlyContinue
+        Write-BiosLog ('Try ' + $try + ' of 3 stopped before flashing: ' + $flash.Reason)
+        if ($flash.Reason -match 'does not match|unexpected WARNING|is not "') { break }
+        Start-Sleep -Seconds 5
+    }
     if ($flash.Result -eq 'abort' -or $flash.Result -eq 'dryrun-ok') {
+        Restore-GigabyteDriver
         Remove-Item -LiteralPath $StageFile -Force -ErrorAction SilentlyContinue
+        if ($flash.Result -eq 'dryrun-ok' -and $Rehearse) {
+            # Also rehearse what surrounds the flash: queue it, run the after-restart check now, then undo all of it.
+            Register-BiosFlashState
+            Start-ScheduledTask -TaskName 'DriverForge-BIOS-Verify' -TaskPath '\DriverForge\'
+            $vf = Join-Path $BiosLogDir 'latest-verify.txt'; $t1 = (Get-Date).AddSeconds(45); $okv = $false
+            while ((Get-Date) -lt $t1 -and -not $okv) {
+                Start-Sleep -Seconds 1
+                if ((Test-Path -LiteralPath $vf) -and (Get-Item -LiteralPath $vf).LastWriteTime -gt (Get-Date).AddSeconds(-50)) { $okv = ((Get-Content -LiteralPath $vf -Raw) -match ('^SUCCESS ' + [regex]::Escape($current) + ' ')) }
+            }
+            Start-Sleep -Seconds 4
+            $note = [bool](Get-ScheduledTask -TaskName 'DriverForge-BIOS-Notify' -TaskPath '\DriverForge\' -ErrorAction SilentlyContinue)
+            foreach ($n in 'DriverForge-BIOS-Verify', 'DriverForge-BIOS-Notify') { Unregister-ScheduledTask -TaskName $n -TaskPath '\DriverForge\' -Confirm:$false -ErrorAction SilentlyContinue }
+            Remove-Item -LiteralPath $PendingFlashFile, (Join-Path $BiosLogDir 'expected.json') -Force -ErrorAction SilentlyContinue
+            & bcdedit.exe /deletevalue '{fwbootmgr}' bootsequence | Out-Null
+            Write-BiosLog ('REHEARSAL after-restart check: ' + $(if ($okv) { 'OK' } else { 'FAILED' }) + ', result notice at sign-in: ' + $(if ($note) { 'OK' } else { 'FAILED' }) + '. Everything was undone.')
+            if (-not ($okv -and $note)) { exit 1 }
+        }
         if ($flash.Result -eq 'dryrun-ok') { Write-BiosLog 'DRY RUN OK: every @BIOS screen matched. Run again without -DryRun to flash.'; exit 0 }
         Write-BiosLog ('ABORT before flashing: ' + $flash.Reason + '. Nothing was flashed.')
         exit 1

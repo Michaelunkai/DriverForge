@@ -236,13 +236,29 @@ pub fn scan_devices() -> Result<Vec<Device>, String> {
 /// Missing driver (28) is included; 22 (disabled by user) and 24 (device not present) are not.
 pub fn problem_devices(d: &[Device]) -> Vec<&Device> {
     d.iter()
-        .filter(|x| x.problem_code != 0 && x.problem_code != 22 && x.problem_code != 24)
+        .filter(|x| x.problem_code != 0 && x.problem_code != 22 && x.problem_code != 24 && !is_dead_usb_port(x))
         .collect()
+}
+
+/// A USB device that does not even answer with its identity (VID_0000): no driver exists for it anywhere.
+/// It is a connection fault that a reset of its port can clear, never a missing driver.
+pub fn is_dead_usb_port(d: &Device) -> bool {
+    d.problem_code != 0 && d.pnp_id.to_ascii_uppercase().starts_with(r"USB\VID_0000&PID_")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unanswered_usb_port_is_not_a_missing_driver() {
+        let bad = Device { pnp_id: r"USB\VID_0000&PID_0002\8&1FB63BB6&0&13".into(), problem_code: 43, ..Default::default() };
+        let real = Device { pnp_id: r"PCI\VEN_10EC&DEV_8125\1".into(), problem_code: 28, ..Default::default() };
+        let all = [bad.clone(), real];
+        assert!(is_dead_usb_port(&bad));
+        assert_eq!(problem_devices(&all).len(), 1);
+        assert!(!is_dead_usb_port(&Device { problem_code: 0, ..bad }));
+    }
 
     #[test]
     fn date_parsing() {

@@ -21,6 +21,8 @@ pub struct Peripheral {
     pub apps: &'static [App],
 }
 
+const BOLT: &str = "Logitech Bolt";
+
 pub const PERIPHERALS: &[Peripheral] = &[
     Peripheral {
         vendor: "GameSir",
@@ -29,6 +31,15 @@ pub const PERIPHERALS: &[Peripheral] = &[
             App { name: "GameSir Nexus", source: "msstore", id: "9PMJKF5NSTDR" },
             App { name: "GameSir Connect", source: "winget", id: "GameSir.GameSirConnect" },
             App { name: "GameSir T4k App", source: "winget", id: "GameSir.GameSirT4kApp" },
+        ],
+    },
+    // Bolt receiver (MX / Ergo / business mice and keyboards): G HUB does not manage it, only Options+ does.
+    Peripheral {
+        vendor: BOLT,
+        hwids: &["VID_046D&PID_C548"],
+        apps: &[
+            App { name: "Logi Options+", source: "winget", id: "Logitech.OptionsPlus" },
+            App { name: "Logitech G HUB", source: "winget", id: "Logitech.GHUB" },
         ],
     },
     Peripheral {
@@ -51,7 +62,7 @@ pub fn detected<'a>(p: &Peripheral, devices: &'a [Device]) -> Vec<&'a Device> {
         .filter(|d| {
             d.hardware_ids.iter().chain(d.compat_ids.iter()).chain(std::iter::once(&d.pnp_id)).any(|h| {
                 let u = h.to_uppercase();
-                p.hwids.iter().any(|f| u.contains(f))
+                p.hwids.iter().any(|f| u.contains(f)) && (p.vendor == BOLT || !u.contains("VID_046D&PID_C548"))
             })
         })
         .collect()
@@ -121,7 +132,7 @@ impl Provider for P {
                 continue;
             }
             let mut any_installed = false;
-            for app in p.apps {
+            for (i, app) in p.apps.iter().enumerate() {
                 let t = match winget(&["list", "--id", app.id, "-e", "--source", app.source]) {
                     Ok(t) => t,
                     Err(e) => {
@@ -130,7 +141,8 @@ impl Provider for P {
                     }
                 };
                 if let Some((inst, avail)) = parse_list(&t, app.id) {
-                    any_installed = true;
+                    // Any app of the vendor is enough, except for Bolt: only its own app (the first) counts.
+                    any_installed |= p.vendor != BOLT || i == 0;
                     provider::note_app(app.name, Some(&inst), Some(avail.as_deref().unwrap_or(&inst)));
                     if let Some(a) = avail {
                         out.push(candidate(p.vendor, app, Some(inst), a));
@@ -181,7 +193,8 @@ mod tests {
         let d = |id: &str| Device { hardware_ids: vec![id.into()], ..Default::default() };
         let ds = [d(r"USB\VID_3537&PID_109C&REV_0100"), d(r"HID\VID_046D&PID_C548&MI_00")];
         let n = |v: &str| detected(PERIPHERALS.iter().find(|p| p.vendor == v).unwrap(), &ds).len();
-        assert_eq!((n("GameSir"), n("Logitech"), n("Corsair")), (1, 1, 0));
+        assert_eq!((n("GameSir"), n(BOLT), n("Logitech"), n("Corsair")), (1, 1, 0, 0));
+        assert_eq!(PERIPHERALS.iter().find(|p| p.vendor == BOLT).unwrap().apps[0].id, "Logitech.OptionsPlus");
     }
 
     #[test]

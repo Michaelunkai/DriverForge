@@ -9,7 +9,8 @@ pub fn qflash_instructions(board: &str, installed: &str, latest: &str, file: &st
     s.push_str("Keep the PC powered the whole time; do not switch it off during the update.
 
 ");
-    s.push_str("HOW TO FLASH (Q-Flash, ~5 min, do NOT turn the PC off during it):\n");
+    s.push_str("TO INSTALL IT: save your work, then run\n\n      updatebios\n\n  It checks the file against GIGABYTE's checksum, flashes it, restarts the PC into Windows by itself\n  and shows the result after you sign in. Do not switch the PC off while it runs.\n\n");
+    s.push_str("MANUAL ALTERNATIVE (Q-Flash, ~5 min, do NOT turn the PC off during it):\n");
     s.push_str(&format!("  1. Copy {file} to the ROOT of a USB stick formatted FAT32 (no sub-folder).\n"));
     s.push_str("  2. Leave the USB stick plugged in. Restart the PC.\n");
     s.push_str("  3. Press DEL repeatedly at the logo to enter BIOS.\n");

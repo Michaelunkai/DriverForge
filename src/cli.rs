@@ -26,6 +26,8 @@ pub struct Args {
     pub log: Option<PathBuf>,
     pub help: bool,
     pub reinstall: Option<String>,
+    pub flash_bios: bool,
+    pub show_apps: bool,
 }
 
 pub const USAGE: &str = "DriverForge - scan, find and silently install the latest drivers
@@ -40,6 +42,10 @@ USAGE: DriverForge [/scan] [--dry-run] [--yes] [--only nvidia|amd|windows|gigaby
   --only <set>         limit providers: nvidia, amd, windows, gigabyte or all (default all)
   --json               machine-readable report on stdout
   --reinstall amd|chipset   repair: reinstall the latest AMD Radeon / chipset package even if current
+  /flash-bios          install a newer BIOS now: verifies the file against GIGABYTE's checksum, flashes it with
+                       @BIOS, restarts the PC by itself and reports the result after the restart.
+                       Does nothing when no newer BIOS exists
+  --show-apps          only bring the open vendor apps to the main screen
   --no-restore-point   skip creating a system restore point
   --auto-reboot        restart automatically (after 30 s) when a restart is needed
   --no-launch          do not start GIGABYTE Control Center at the end
@@ -69,6 +75,8 @@ pub fn parse<I: IntoIterator<Item = String>>(it: I) -> Result<Args, String> {
         log: None,
         help: false,
         reinstall: None,
+        flash_bios: false,
+        show_apps: false,
     };
     let mut it = it.into_iter();
     while let Some(arg) = it.next() {
@@ -78,6 +86,7 @@ pub fn parse<I: IntoIterator<Item = String>>(it: I) -> Result<Args, String> {
             Some(r) if !r.is_empty() && !r.contains(['/', '\\', ':']) => format!("--{r}"),
             // Git Bash rewrites "/scan" into "C:/Program Files/Git/scan"; recover the switch name.
             None if arg.to_ascii_lowercase().ends_with("/git/scan") => "--scan".to_string(),
+            None if arg.to_ascii_lowercase().ends_with("/git/flash-bios") => "--flash-bios".to_string(),
             _ => arg,
         };
         match arg.to_ascii_lowercase().as_str() {
@@ -91,6 +100,8 @@ pub fn parse<I: IntoIterator<Item = String>>(it: I) -> Result<Args, String> {
             "--no-launch" => a.no_launch = true,
             "--no-gcc" => a.no_gcc = true,
             "--ryzenmaster-latest" => a.ryzenmaster_latest = true,
+            "--flash-bios" => a.flash_bios = true,
+            "--show-apps" => a.show_apps = true,
             "--quiet" | "-q" => a.quiet = true,
             "-h" | "--help" => a.help = true,
             "--version" | "-v" => {
@@ -121,6 +132,11 @@ mod tests {
     use super::*;
     fn p(s: &[&str]) -> Result<Args, String> {
         parse(s.iter().map(|x| x.to_string()))
+    }
+    #[test]
+    fn flash_bios_forms() {
+        for f in ["/flash-bios", "--flash-bios", "C:/Program Files/Git/flash-bios"] { assert!(p(&[f]).unwrap().flash_bios, "{f}"); }
+        assert!(!p(&[]).unwrap().flash_bios);
     }
     #[test]
     fn flags() {

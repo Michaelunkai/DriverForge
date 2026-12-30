@@ -1,5 +1,18 @@
 # BIOS update  - X870E AORUS PRO rev 1.1
 
+**Update 2026-12-30.** Version order: a letter marks a beta, the plain number is the final release and is NEWER
+(FB1a, FB1b, FB1, FB2a ... FB2e, FB2, FB3a). Earlier builds ranked FB2e above FB2 and offered a downgrade. A file
+published before the installed BIOS was built is never offered. DriverForge now also asks download.gigabyte.com directly
+for newer files, but only GIGABYTE's own support page for this board (rev 1.1) can announce an update.
+
+`updatebios` installs it: no other step. It confirms the version on the page, downloads and checks the file (name, size,
+checksum), runs as its own Windows task (closing the window cannot interrupt a flash), enables the GIGABYTE driver
+`gdrv3` for the update only (it is normally disabled, and @BIOS cannot work without it), drives @BIOS, restarts into
+Windows, checks the version and shows the result at sign-in. With no newer BIOS it changes nothing.
+`Update-BIOS.ps1 -Rehearse` runs all of it with the installed version and presses Cancel on the last page.
+A flash resets BIOS settings to defaults (EXPO, PBO, fan curves), set them again afterwards. FB2 is the latest as of
+2026-12-30, so the "Current state" table below is history.
+
 Files here (also on the PC at `F:\study\projects\DriverForge\`):
 - `Update-BIOS.ps1`  - the script. Run it yourself when ready.
 - `Verify-BIOS.ps1`  - one-time post-reboot check (registered as a scheduled task by Update-BIOS.ps1; it removes itself after one run).

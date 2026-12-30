@@ -29,8 +29,9 @@ pub fn map_exit_code(code: i32) -> Outcome {
     match code {
         0 => Outcome::Installed,
         3010 | 1641 => Outcome::InstalledRebootNeeded,
-        // pnputil: driver package staged but no device took it right now; the verification pass decides.
-        259 => Outcome::Installed,
+        // ERROR_NO_MORE_ITEMS (pnputil / DiInstallDriver): nothing in the package is better than what Windows already uses.
+        259 => Outcome::Skipped("Windows already uses an equal or better driver".into()),
+        1638 => Outcome::Skipped("the same or a newer version is already installed".into()),
         c => Outcome::Failed(format!("installer exited with code {c}")),
     }
 }
@@ -112,20 +113,28 @@ fn install_infs(dir: &Path) -> Result<i32, String> {
         return Err("no .inf files to install".into());
     }
     let before = oem_infs();
-    let mut reboot = false;
-    for inf in &infs {
-        match win::di_install_driver(inf) {
-            Ok(r) => {
+    install_each(&infs, &win::di_install_driver, &|| rollback_new_oem(&before, &infs))
+}
+
+/// Install every INF of a package. An INF that is not better than the installed driver (`Ok(None)`) is normal in
+/// multi-component packages (Realtek ships 11 INFs, one of them new) and must never stop the remaining ones.
+fn install_each(infs: &[PathBuf], install: &dyn Fn(&Path) -> Result<Option<bool>, String>, rollback: &dyn Fn() -> String) -> Result<i32, String> {
+    let (mut reboot, mut done) = (false, 0usize);
+    for inf in infs {
+        match install(inf) {
+            Ok(Some(r)) => {
                 reboot |= r;
+                done += 1;
                 crate::log::info(&format!("DiInstallDriver ok: {} (reboot={r})", inf.display()));
             }
+            Ok(None) => crate::log::info(&format!("DiInstallDriver: {} already installed (equal or better driver in use)", inf.display())),
             Err(e) => {
-                let note = rollback_new_oem(&before, &infs);
+                let note = rollback();
                 return Err(format!("{e}; {note}"));
             }
         }
     }
-    Ok(if reboot { 3010 } else { 0 })
+    Ok(if reboot { 3010 } else if done == 0 { 259 } else { 0 })
 }
 
 /// Safety rule: a rollback may remove ONLY an oem INF that is byte-identical to an INF of the package
@@ -875,15 +884,16 @@ mod win {
 
     /// Verify with WinVerifyTrust, return the signer's simple display name.
     /// Stage + install one INF through the newdev API (the API behind `pnputil /add-driver /install`).
-    /// Ok(reboot_needed). Fails with the Win32 error code, e.g. 0xE0000203 (no matching device is fine and reported as Ok).
-    pub fn di_install_driver(inf: &Path) -> Result<bool, String> {
+    /// Ok(Some(reboot_needed)); Ok(None) = 0x80070103 ERROR_NO_MORE_ITEMS, Windows already has an equal or better driver. Fails with the Win32 error code, e.g. 0xE0000203 (no matching device is fine and reported as Ok).
+    pub fn di_install_driver(inf: &Path) -> Result<Option<bool>, String> {
         use windows::Win32::Devices::DeviceAndDriverInstallation::{DiInstallDriverW, DIINSTALLDRIVER_FLAGS};
         use windows::core::BOOL;
         let w = wide(inf);
         let mut reboot = BOOL(0);
         let r = unsafe { DiInstallDriverW(None, PCWSTR(w.as_ptr()), DIINSTALLDRIVER_FLAGS(0), Some(&mut reboot)) };
         match r {
-            Ok(()) => Ok(reboot.as_bool()),
+            Ok(()) => Ok(Some(reboot.as_bool())),
+            Err(e) if e.code().0 as u32 == 0x8007_0103 => Ok(None),
             Err(e) => Err(format!("DiInstallDriver {}: {e}", inf.display())),
         }
     }
@@ -1281,6 +1291,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         assert!(install_infs(&d).unwrap_err().contains("no .inf"));
+    }
+
+    #[test]
+    fn an_already_current_inf_does_not_stop_the_package() {
+        // Real case 2026-12-30: RealtekASIO.inf (current) came before RealtekService.inf (new 1.0.1061.0).
+        let infs: Vec<PathBuf> = ["RealtekASIO.inf", "RealtekService.inf"].iter().map(PathBuf::from).collect();
+        let seen = std::cell::RefCell::new(Vec::new());
+        let run = |p: &Path| { seen.borrow_mut().push(p.display().to_string()); Ok(if p.ends_with("RealtekASIO.inf") { None } else { Some(false) }) };
+        assert_eq!(install_each(&infs, &run, &|| panic!("no rollback")), Ok(0));
+        assert_eq!(seen.borrow().len(), 2);
+        assert_eq!(install_each(&infs, &|_| Ok(None), &|| panic!("no rollback")), Ok(259));
+        assert!(matches!(map_exit_code(259), Outcome::Skipped(_)));
+        assert_eq!(install_each(&infs, &|_| Err("bad".into()), &|| "rolled back".into()), Err("bad; rolled back".into()));
     }
 
     #[test]

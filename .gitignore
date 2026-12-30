@@ -14,3 +14,14 @@ bak/*.exe*
 target*/
 out*/
 qa/out*/
+
+# local only: backups, staged downloads, dependencies, machine scans
+node_modules/
+.staging/
+bak/
+*.bak-*
+qa/pnpinv-scan.*
+tools/bios-online/*.out
+bios/latest-bios.txt
+bios/BIOS-STEPS.txt
+__pycache__/

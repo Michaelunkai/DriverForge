@@ -178,6 +178,10 @@ if (-not $keepTask) {
         Write-VLog ('Removed staged BIOS copy ' + $exp.desktop_copy)
     }
 }
+if (-not $keepTask -and $exp -and $exp.gdrv3_restore_disabled) {
+    & sc.exe config gdrv3 start= disabled | Out-Null
+    Write-VLog 'GIGABYTE driver gdrv3 set back to disabled, as it was before the update.'
+}
 if ($code -eq 0 -and $exp -and $exp.bitlocker_suspended) {
     foreach ($mp in @($exp.bitlocker_suspended)) {
         try { Resume-BitLocker -MountPoint $mp -ErrorAction Stop | Out-Null; Write-VLog ('BitLocker resumed on ' + $mp) } catch { Write-VLog ('BitLocker resume skipped on ' + $mp + ': ' + $_.Exception.Message) }
@@ -188,7 +192,7 @@ if ($code -eq 0 -and $exp -and $exp.bitlocker_suspended) {
 # startup, before anyone is signed in).
 if ($exp -and $exp.notify_user) {
     try {
-        $msgCmd = '$t = Get-Content -LiteralPath ''' + $latestFile + ''' -Raw; Add-Type -AssemblyName PresentationFramework; [void][System.Windows.MessageBox]::Show(''BIOS update result: '' + $t, ''DriverForge BIOS'', ''OK'', ''Information'', ''None'', ''DefaultDesktopOnly''); Unregister-ScheduledTask -TaskName DriverForge-BIOS-Notify -TaskPath ''\DriverForge\'' -Confirm:$false'
+        $msgCmd = '$t = Get-Content -LiteralPath ''' + $latestFile + ''' -Raw; [void](New-Object -ComObject WScript.Shell).Popup((''BIOS update result: '' + $t + '' (closes by itself)''), 60, ''DriverForge BIOS'', 4160); Unregister-ScheduledTask -TaskName DriverForge-BIOS-Notify -TaskPath ''\DriverForge\'' -Confirm:$false'
         $nAct = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument ('-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -Command "' + $msgCmd.Replace('"', '\"') + '"')
         $nTrg = New-ScheduledTaskTrigger -AtLogOn -User $exp.notify_user
         $nPri = New-ScheduledTaskPrincipal -UserId $exp.notify_user -LogonType Interactive -RunLevel Limited

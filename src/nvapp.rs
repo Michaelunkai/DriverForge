@@ -9,7 +9,7 @@
 //! documented community/NVIDIA-forum set (no vendor manifest exists to cite; not executed here).
 use crate::provider::Provider;
 use crate::types::{Candidate, Device, InstallKind, Outcome};
-use crate::{http, install_guard, installer, version};
+use crate::{http, installer, version};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -161,7 +161,6 @@ const WINDOW_WAIT: Duration = Duration::from_secs(45);
 pub enum LaunchOutcome {
     Running,
     DryRun,
-    RebootNeeded,
     Failed(String),
 }
 
@@ -296,7 +295,7 @@ fn wait_window(timeout: Duration) -> Window {
     .unwrap_or(Window::Other)
 }
 
-fn app_exe() -> PathBuf {
+pub fn app_exe() -> PathBuf {
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
     PathBuf::from(pf).join(r"NVIDIA Corporation\NVIDIA App\CEF\NVIDIA App.exe")
 }
@@ -413,14 +412,11 @@ fn repair() -> Result<(), String> {
 }
 
 /// Launch NVIDIA App and verify its main window opens without the error dialog.
-/// Order: reboot check, wait services, launch, relaunch once, reinstall once, launch.
+/// Order: wait services, launch, relaunch once, reinstall once, launch.
 /// Dry run performs no I/O and launches nothing.
 pub fn launch_verified(dry_run: bool) -> LaunchOutcome {
     if dry_run {
         return LaunchOutcome::DryRun;
-    }
-    if install_guard::reboot_pending() {
-        return LaunchOutcome::RebootNeeded;
     }
     let exe = app_exe();
     if !exe.is_file() {
@@ -450,9 +446,6 @@ pub fn launch_verified(dry_run: bool) -> LaunchOutcome {
     crate::report::step("NVIDIA App: still failing; reinstalling silently");
     if let Err(e) = repair() {
         return LaunchOutcome::Failed(format!("NVIDIA App repair failed: {e}"));
-    }
-    if install_guard::reboot_pending() {
-        return LaunchOutcome::RebootNeeded;
     }
     if !wait_services(SERVICE_WAIT) {
         crate::log::warn("nvapp: NVIDIA services still not running after reinstall; launching anyway");

@@ -36,6 +36,28 @@ fn path() -> PathBuf {
     crate::log::state_dir().join("reboot_marker.txt")
 }
 
+/// Packages that asked for a restart, remembered until the PC really restarts: a second run in the same Windows
+/// session must not say "no reboot needed". Text form: `boot=<secs>` then one name per line.
+pub fn merge_owed(prev: &str, new: &[String], boot: i64) -> Vec<String> {
+    let mut l = prev.lines();
+    let same = l.next().and_then(|b| b.strip_prefix("boot=")).and_then(|b| b.trim().parse().ok()).map_or(false, |b: i64| same_boot(b, boot));
+    let mut v: Vec<String> = if same { l.filter(|x| !x.trim().is_empty()).map(str::to_string).collect() } else { Vec::new() };
+    for n in new { if !v.contains(n) { v.push(n.clone()); } }
+    v
+}
+
+/// Add `new` to the remembered list and return everything still waiting for a restart.
+pub fn owed(new: &[String]) -> Vec<String> {
+    let p = crate::log::state_dir().join("reboot_owed.txt");
+    let boot = boot_time();
+    let v = merge_owed(&std::fs::read_to_string(&p).unwrap_or_default(), new, boot);
+    if v.is_empty() { let _ = std::fs::remove_file(&p); } else {
+        let _ = std::fs::create_dir_all(crate::log::state_dir());
+        let _ = std::fs::write(&p, format!("boot={boot}\n{}\n", v.join("\n")));
+    }
+    v
+}
+
 fn ser(m: &Marker) -> String {
     let mut s = format!("boot={}\n", m.boot);
     for a in &m.asked { s += &format!("asked={a}\n"); }
@@ -65,6 +87,14 @@ pub fn filter(present: Vec<String>) -> Vec<String> {
 mod tests {
     use super::*;
     fn v(s: &[&str]) -> Vec<String> { s.iter().map(|x| x.to_string()).collect() }
+    #[test]
+    fn restart_request_survives_later_runs_but_not_a_restart() {
+        let a = "AMD Radeon 26.12.1".to_string();
+        assert_eq!(merge_owed("", &[a.clone()], 1000), vec![a.clone()]);
+        assert_eq!(merge_owed("boot=1000\nAMD Radeon 26.12.1\n", &[], 1010), vec![a.clone()], "same Windows session");
+        assert_eq!(merge_owed("boot=1000\nAMD Radeon 26.12.1\n", &[a.clone()], 1010).len(), 1);
+        assert!(merge_owed("boot=1000\nAMD Radeon 26.12.1\n", &[], 90000).is_empty(), "restarted");
+    }
     #[test]
     fn same_boot_marker_suppresses_and_new_boot_clears() {
         let r = v(&["pending file rename operations (x)"]);

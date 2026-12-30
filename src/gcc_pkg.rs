@@ -12,7 +12,7 @@ use std::path::{Component, Path, PathBuf};
 const MAX_EXTRACT_BYTES: u64 = 4 << 30;
 /// Exact Authenticode subject names accepted for GIGABYTE packages.
 /// Exact signer names (same list as gcc_install::GIGABYTE_SIGNERS; current setups are signed "GIGA-BYTE TECHNOLOGY CO., LTD.").
-const SIGNER_NAMES: &[&str] = &["GIGABYTE TECHNOLOGY Co., Ltd.", "GIGA-BYTE TECHNOLOGY CO., LTD.", "GIGA-BYTE TECHNOLOGY CO.,LTD."];
+const SIGNER_NAMES: &[&str] = &["GIGABYTE TECHNOLOGY Co., Ltd.", "GIGA-BYTE TECHNOLOGY CO., LTD.", "GIGA-BYTE TECHNOLOGY CO.,LTD.", "GIGA-BYTE Technology Co., Ltd."];
 
 /// Download (resumable, sha256 when known), extract when zipped, verify the setup exe signer.
 /// Reuses an already-downloaded file in `work_dir` when its sha256 matches the release.

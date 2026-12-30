@@ -271,7 +271,8 @@ pub struct PostRebootInput<'a> {
     pub still_pending: usize,
     pub bios_update: Option<(String, String, String)>,
     pub wu_used: bool,
-    pub apps_deferred: bool,
+    /// Apps that could not be opened in this run (empty = all open).
+    pub apps_failed: &'a [String],
 }
 
 /// Pure: numbered steps Michael must do after rebooting, in order. Empty
@@ -311,7 +312,7 @@ pub fn post_reboot_steps(input: &PostRebootInput) -> Vec<String> {
     }
     if let Some((installed, latest, file)) = &input.bios_update {
         steps.push(format!(
-            "BIOS update {installed} -> {latest} is prepared — follow the Q-Flash guide printed below (copy {file} to the ROOT of a FAT32 USB stick, reboot, press DEL, Q-Flash, Load Optimized Defaults, F10)."
+            "BIOS update {installed} -> {latest} is downloaded and verified ({file}) — run updatebios to install it (it restarts the PC by itself)."
         ));
     }
     if input.wu_used {
@@ -320,11 +321,8 @@ pub fn post_reboot_steps(input: &PostRebootInput) -> Vec<String> {
                 .to_string(),
         );
     }
-    if input.apps_deferred {
-        steps.push(
-            "After reboot, open NVIDIA App and GIGABYTE Control Center to verify their services are Running."
-                .to_string(),
-        );
+    if !input.apps_failed.is_empty() {
+        steps.push(format!("After the restart, run DriverForge again to open: {}.", input.apps_failed.join(", ")));
     }
     steps
 }
@@ -634,12 +632,12 @@ mod tests {
             still_pending: 1,
             bios_update: Some(("FB2a".into(), "FB2e".into(), "X870EAORUSPRO11.FB2e".into())),
             wu_used: true,
-            apps_deferred: true,
+            apps_failed: &["AMD Software".to_string()],
         };
         let steps = post_reboot_steps(&input);
         assert_eq!(steps.len(), 6);
         assert!(steps[0].contains("staged installer"));
-        assert!(steps.iter().any(|s| s.contains("Q-Flash")));
+        assert!(steps.iter().any(|s| s.contains("updatebios")));
         assert!(steps.iter().any(|s| s.contains("re-paused")));
         let empty = post_reboot_steps(&PostRebootInput {
             staged: &[],
@@ -648,7 +646,7 @@ mod tests {
             still_pending: 0,
             bios_update: None,
             wu_used: false,
-            apps_deferred: false,
+            apps_failed: &[],
         });
         assert!(empty.is_empty());
         assert!(post_reboot_block(&empty).contains("None — nothing installed or staged"));

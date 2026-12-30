@@ -21,6 +21,16 @@ const GCC_SILENT_ARGS: &[&str] = &["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTA
 
 struct Gcc;
 
+/// Installed version, only when the program really is on disk. A registry entry without files (deleted or
+/// offloaded folder) counts as not installed, so the run reinstalls it instead of reporting "up to date".
+pub fn working_version() -> Option<String> {
+    usable(gcc_detect::detect().map(|g| g.version), crate::gcc_launch::find_gcc_exe().is_some())
+}
+
+fn usable(registered: Option<String>, exe_found: bool) -> Option<String> {
+    registered.filter(|_| exe_found)
+}
+
 impl Provider for Gcc {
     fn name(&self) -> &'static str {
         "gigabyte"
@@ -30,7 +40,10 @@ impl Provider for Gcc {
         let gigabyte = gcc_sources::is_gigabyte();
         let mut out = Vec::new();
         if gigabyte {
-            let installed = gcc_detect::detect().map(|g| g.version);
+            let installed = working_version();
+            if let (None, Some(g)) = (&installed, gcc_detect::detect()) {
+                crate::log::progress(&format!("GIGABYTE Control Center {} is registered but its program files are missing: it will be reinstalled", g.version));
+            }
             match gcc_latest::latest() {
                 Ok(rel) => {
                     crate::log::progress(&format!(
@@ -102,7 +115,7 @@ pub fn provider() -> Box<dyn Provider> {
 
 /// True when the candidate is the GCC package (executed via `install`, never by the generic runner).
 pub fn is_gcc(c: &Candidate) -> bool {
-    c.vendor == GCC_VENDOR && c.component == GCC_COMPONENT
+    c.vendor == GCC_VENDOR && (c.component == GCC_COMPONENT || gcc_drivers::module_of(c).is_some())
 }
 
 /// Candidate only when GCC is missing or older than `rel`. Pure: decision testable offline.
@@ -143,13 +156,16 @@ pub fn install(c: &Candidate, dry_run: bool) -> Outcome {
         Ok(d) => d,
         Err(e) => return Outcome::Failed(format!("GIGABYTE Control Center: protected work dir: {e}")),
     };
-    crate::log::progress(&format!("Downloading GIGABYTE Control Center {} ...", c.latest));
+    crate::log::progress(&format!("Downloading {} {} ...", c.component, c.latest));
     let out = match gcc_pkg::fetch(&rel, &work) {
         Ok(setup) => {
-            crate::log::progress(&format!("Installing GIGABYTE Control Center {} ... running", c.latest));
-            gcc_install::install_gcc(&setup, &c.latest, false)
+            crate::log::progress(&format!("Installing {} {} ... running", c.component, c.latest));
+            match gcc_drivers::module_of(c) {
+                Some(ap) => gcc_install::install_module(&setup, &ap, &c.latest),
+                None => gcc_install::install_gcc(&setup, &c.latest, false),
+            }
         }
-        Err(e) => Outcome::Failed(format!("GIGABYTE Control Center download: {e}")),
+        Err(e) => Outcome::Failed(format!("{} download: {e}", c.component)),
     };
     let _ = std::fs::remove_dir_all(work.parent().unwrap_or(&work)); // whole DriverForge-<pid>-<nanos> root
     out
@@ -167,6 +183,13 @@ mod tests {
             size_bytes: Some(1234),
             source: "fake".into(),
         }
+    }
+
+    #[test]
+    fn registered_without_files_counts_as_missing() {
+        assert_eq!(usable(Some("26.11.17.01".into()), false), None);
+        assert_eq!(usable(Some("26.11.17.01".into()), true).as_deref(), Some("26.11.17.01"));
+        assert!(gcc_candidate(usable(Some("26.11.17.01".into()), false).as_deref(), &rel("26.11.17.01")).is_some());
     }
 
     #[test]

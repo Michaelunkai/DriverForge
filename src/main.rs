@@ -1,4 +1,3 @@
-mod monitor;
 mod amd_app;
 mod amd_chipset;
 mod amd_ryzenmaster;
@@ -7,6 +6,7 @@ mod amd_guard;
 // check. The allow keeps the release build at zero warnings until it is wired in.
 #[allow(dead_code)]
 mod amd_vcache;
+mod ryzen_pbo;
 mod perf;
 mod peripherals;
 mod amd_gpu;
@@ -59,6 +59,7 @@ mod wupdater;
 mod wupolicy;
 mod finalreport;
 mod staging;
+mod usbfix;
 
 use cli::Only;
 use provider::Provider;
@@ -292,7 +293,8 @@ fn wu_reasons(only: Only, devices: &[types::Device], pending: &[(String, Candida
             out.push(("Problem".into(), format!("{} still reports problem code {} with no driver found", d.name, d.problem_code)));
         }
     }
-    for d in devices.iter().filter(|d| d.driver_version.is_none()) {
+    // Root/virtual nodes without a problem code have no driver by design: never a reason to open Windows Update.
+    for d in devices.iter().filter(|d| d.driver_version.is_none() && !(d.problem_code == 0 && matches!(catalog::route(d), catalog::Route::NoHwid | catalog::Route::RootVirtual)) && !scan::is_dead_usb_port(d)) {
         let covered = pending.iter().any(|(_, c)| candidate_matches_device(c, d));
         if !covered {
             out.push(("Missing".into(), format!("{} has no driver installed", d.name)));
@@ -406,6 +408,19 @@ fn exit_code_for(failures: usize, reboot: bool, updates_available: bool) -> i32 
     if failures > 0 { 1 } else if reboot { 2 } else if updates_available { 5 } else { 0 }
 }
 
+/// INCOMPLETE notes that are warnings only (never a failed run): GIGABYTE sites answering 403,
+/// a Windows Update search timeout (Catalog used instead), and the Windows Update driver-delivery
+/// policy blocker reported in scan/dry-run (the exe lifts it only on a real elevated run).
+const WARNING_ONLY_INCOMPLETE: &[&str] = &[
+    "GIGABYTE",
+    "Windows Update search did not complete",
+    "Windows Update driver delivery is blocked by policy",
+];
+
+fn incomplete_is_failure(note: &str) -> bool {
+    !WARNING_ONLY_INCOMPLETE.iter().any(|p| note.starts_with(p))
+}
+
 fn reboot_pending_reasons() -> Vec<&'static str> {
     let present: Vec<String> = reboot_pending_raw().into_iter().map(|s| s.to_string()).collect();
     reboot_marker::filter(present).into_iter().map(|s| &*Box::leak(s.into_boxed_str())).collect()
@@ -450,6 +465,21 @@ fn is_wu_timeout(provider: &str, err: &str) -> bool {
         }
 }
 
+/// A broken MSI registration that this run repaired is information; only an unrepaired one is a warning.
+fn log_msi_guard(lines: &[String]) {
+    for (l, w) in msi_guard_levels(lines) { if w { log::warn(l) } else { log::info(l) } }
+}
+
+fn msi_guard_levels(lines: &[String]) -> Vec<(&String, bool)> {
+    let fixed: Vec<&str> = lines.iter().filter_map(|l| l.split("FIXED ").nth(1)?.split(": ").next()).collect();
+    lines.iter().map(|l| (l, (l.contains("BROKEN") && !fixed.iter().any(|f| l.contains(f))) || l.contains("failed"))).collect()
+}
+
+/// Every vendor app window goes to the main screen. Returns how many are still elsewhere.
+fn show_apps_on_main_screen() -> usize {
+    gcc_launch::show_on_main_screen(&nvapp::app_exe(), "") + gcc_launch::show_gcc() + amd_app::show_amd_software() + amd_app::show_ryzen_master()
+}
+
 fn windows_reboot_pending() -> bool {
     !reboot_pending_reasons().is_empty()
 }
@@ -478,7 +508,6 @@ fn restart_notice(pkg_reboot: bool, reasons: &[String], cause: &str) -> Option<S
 fn run() -> i32 {
     report::init_console();
     report::start_clock();
-    monitor::start_guard();
     let args = match cli::parse(std::env::args().skip(1)) {
         Ok(a) => a,
         Err(e) => {
@@ -496,6 +525,12 @@ fn run() -> i32 {
             Err(e) => { eprintln!("Ryzen Master latest lookup failed: {e}"); 1 }
         };
     }
+    if args.flash_bios && !installer::is_admin() {
+        return match elevate::relaunch_as_admin() { Ok(()) => 0, Err(e) => { eprintln!("BIOS update needs Administrator: {e}"); 3 } };
+    }
+    if args.flash_bios {
+        return bios::flash();
+    }
     let scan_mode = args.scan_only;
     let dry = args.dry_run || scan_mode;
     if !dry && !installer::is_admin() {
@@ -507,6 +542,11 @@ fn run() -> i32 {
     }
     let logp = args.log.clone().unwrap_or_else(|| crate::log::state_dir().join("DriverForge.log"));
     log::init(&logp);
+    if args.show_apps {
+        let off = show_apps_on_main_screen();
+        println!("{}", if off == 0 { "All open vendor apps are on the main screen.".to_string() } else { format!("{off} window(s) could not be moved to the main screen.") });
+        return if off == 0 { 0 } else { 1 };
+    }
     { let n = installer::purge_stale_work_dirs(false); if n > 0 { log::info(&format!("removed {n} stale DriverForge work folder(s) from C:")); } }
     // Phase 6: Windows Update is a last resort, used only at the very end for
     // gaps no other source can cover (see gather_all). The guard is therefore
@@ -532,6 +572,12 @@ fn run() -> i32 {
         for l in perf::cleanup_boot_items().into_iter().chain(perf::apply()) {
             if l.starts_with("FAIL") { log::err(&l) } else { log::info(&l) }
         }
+        if let Some(cpu) = amd_vcache::cpu_name() {
+            let rm = ryzen_master::detect().is_some();
+            for l in ryzen_pbo::run(&cpu, rm, &log::state_dir().join("PBO-BIOS-STEPS.txt")) {
+                if l.starts_with("WARN") { log::warn(&l) } else { log::info(&l) }
+            }
+        }
         if !args.json { println!("  Max-performance profile applied (power plan, boost, core parking, Game Mode, GPU scheduling; nothing is set at boot/logon)."); }
         if args.apply_performance {
             return if apply_nvidia_max(args.json) { 0 } else { 1 };
@@ -545,9 +591,7 @@ fn run() -> i32 {
     log::info("RE-CHECK: AMD chipset, Radeon driver, Ryzen Master and Ryzen app are re-checked and re-installed if missing or older on EVERY run");
     for (n, v) in &amd_before { log::info(&format!("RE-CHECK AMD present: {n} {v}")); }
     // MSI source guard (every run, also dry-run reports only): no AMD MSI product may keep a dangling source.
-    for l in msi_guard::preflight(!dry) {
-        if l.contains("BROKEN") || l.contains("failed") { log::warn(&l) } else { log::info(&l) }
-    }
+    log_msi_guard(&msi_guard::preflight(!dry));
     if !dry { let _ = msi_guard::keep_permanent_copy("AMD_Chipset_Drivers.msi"); }
     let quiet = args.json;
     report::set_json_mode(args.json);
@@ -579,6 +623,12 @@ fn run() -> i32 {
             rows.push(fail_row("scan".into(), e));
             Vec::new()
         }
+    };
+    // A USB port whose device stopped answering is reset (that port only) before anything else is judged.
+    let (devices, dead_ports) = if dry { (devices, Vec::new()) } else {
+        let (lines, dead) = usbfix::repair(&devices);
+        for l in &lines { log::info(l); if !quiet { println!("  {l}"); } }
+        if lines.is_empty() { (devices, dead) } else { (scan::scan_devices().unwrap_or(devices), dead) }
     };
     let problems = scan::problem_devices(&devices).len();
     for (n, p) in radio::plan(&devices) { log::info(&format!("radio hwid match: {n} -> {p}")); }
@@ -648,6 +698,11 @@ fn run() -> i32 {
     let wu_errored = errors.iter().any(|(n, _)| n == "windows-update");
     let mut incomplete = provider::take_incomplete();
     let mut info = provider::take_info();
+    for d in &dead_ports {
+        let a = usbfix::advice(d, inv_keep.as_deref().unwrap_or(&[]));
+        log::warn(&a);
+        info.push(a);
+    }
     for (name, e) in errors {
         // A Windows Update search timeout / unavailable service is a warning, never a failed run: the Microsoft Update Catalog sweep above is the fallback.
         if is_wu_timeout(&name, &e) {
@@ -669,7 +724,7 @@ fn run() -> i32 {
         classreport::log_all(&devices, &pending);
     }
     // GIGABYTE sites answer HTTP 403 to automated clients: shown as an INCOMPLETE warning, never a failed run.
-    if incomplete.iter().any(|s| !s.starts_with("GIGABYTE") && !s.starts_with("Windows Update search did not complete")) {
+    if incomplete.iter().any(|s| incomplete_is_failure(s)) {
         failures += 1;
     }
 
@@ -811,7 +866,9 @@ fn run() -> i32 {
             .filter(|r| r.outcome.starts_with("Installed"))
             .map(|r| r.component.clone())
             .collect();
-        let waiting = still.iter().filter(|(_, c)| {
+        // Only device drivers bind at a restart: a runtime or app that is still old after its install simply failed.
+        let waiting = still.iter().filter(|(p, c)| {
+            if matches!(p.as_str(), "runtimes" | "peripherals" | "gigabyte" | "nvapp" | "amd_ryzenmaster") { return false; }
             let name = report::clean_component(&c.component);
             installed_ok.iter().any(|i| i.contains(&name) || name.contains(i.as_str()))
         }).count();
@@ -892,12 +949,12 @@ fn run() -> i32 {
     }
 
     report::phase(5, 5, "Opening apps");
+    let mut apps_failed: Vec<String> = Vec::new();
     // Pending reboot is explicit in every mode (install, dry-run, scan): never reported as up to date, exit 2.
     if windows_reboot_pending() {
         reboot = true;
     }
     let updates_available = scan_mode && rows.iter().any(report::is_pending);
-    let code = exit_code_for(failures, reboot, updates_available);
 
     // AMD installers add boot items (Run value, logon tasks): remove them again after the installs.
     if !dry {
@@ -905,36 +962,88 @@ fn run() -> i32 {
             if l.starts_with("FAIL") { log::warn(&l) } else { log::info(&format!("after installs: {l}")) }
         }
     }
-    // Final step: open GIGABYTE Control Center after a successful install / up-to-date run.
+    // Final step: open every vendor app, one after the other, also when a restart is pending (the installed
+    // versions keep working until then).
     // Never on dry-run, scan-only or --no-launch; a launch failure is a warning, not an exit-code change.
-    if !dry && !args.no_launch && !reboot {
+    if !dry && !args.no_launch {
         let nv_res = match nvapp::launch_verified(false) {
             nvapp::LaunchOutcome::Running | nvapp::LaunchOutcome::DryRun => Ok(()),
-            nvapp::LaunchOutcome::RebootNeeded => Err("a restart is needed first".to_string()),
             nvapp::LaunchOutcome::Failed(e) => Err(e),
         };
         for l in amd_app::apply_settings() {
             if l.starts_with("FAIL") { log::warn(&l) } else { log::info(&l) }
         }
-        for (app, res) in [("NVIDIA App", nv_res), ("GIGABYTE Control Center", gcc_launch::launch_gcc()), ("AMD Software", amd_app::launch())] {
-            if let Err(e) = &res {
-                log::warn(&format!("could not open {app}: {e}"));
+        let mut nv_res = Some(nv_res);
+        let steps: [(&str, &mut dyn FnMut() -> Result<(), String>); 4] = [
+            ("NVIDIA App", &mut || nv_res.take().unwrap_or(Ok(()))),
+            ("GIGABYTE Control Center", &mut gcc_launch::launch_gcc),
+            ("AMD Software", &mut amd_app::launch),
+            ("AMD Ryzen Master", &mut amd_app::launch_ryzen_master),
+        ];
+        for (app, open) in steps {
+            let res = open();
+            match &res {
+                Ok(()) => {
+                    let off = match app {
+                        "NVIDIA App" => gcc_launch::show_on_main_screen(&nvapp::app_exe(), ""),
+                        "GIGABYTE Control Center" => gcc_launch::show_gcc(),
+                        "AMD Software" => amd_app::show_amd_software(),
+                        _ => amd_app::show_ryzen_master(),
+                    };
+                    log::info(&format!("app open: {app}"));
+                    if off > 0 { log::warn(&format!("{app}: {off} window(s) could not be moved to the main screen")); }
+                }
+                Err(e) => {
+                    log::warn(&format!("could not open {app}: {e}"));
+                    apps_failed.push(app.to_string());
+                }
             }
             if !quiet {
                 println!("  {}", report::launch_line(app, &res));
             }
+            // Control Center has now matched its modules to this PC: install whatever is missing or older.
+            if app == "GIGABYTE Control Center" && res.is_ok() && !args.no_gcc && matches!(args.only, Only::All | Only::Gigabyte) {
+                let done: Vec<(String, String)> = rows.iter().map(|r| (r.component.clone(), r.latest.clone())).collect();
+                for _ in 0..10 { if !gcc_drivers::module_names().is_empty() { break; } std::thread::sleep(std::time::Duration::from_secs(2)); }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let found = gcc_drivers::check(&devices).unwrap_or_default();
+                let todo: Vec<Candidate> = found.into_iter().filter(|c| !done.iter().any(|(n, l)| *l == c.latest && (n.contains(&c.component) || c.component.contains(n.as_str())))).collect();
+                for (i, c) in todo.iter().enumerate() {
+                    let o = gcc::install(c, false);
+                    match &o { Outcome::Failed(_) => failures += 1, Outcome::InstalledRebootNeeded => reboot = true, _ => {} }
+                    let row = mk_row("gigabyte", c, report::outcome_text(&o));
+                    if !quiet { print!("{}", report::install_line(i + 1, todo.len(), &row)); }
+                    rows.push(row);
+                }
+                if !todo.is_empty() {
+                    // Restart it so the new modules are loaded, ready to use.
+                    gcc_launch::stop_gcc();
+                    if let Err(e) = gcc_launch::launch_gcc() { log::warn(&format!("GIGABYTE Control Center after module install: {e}")); apps_failed.push(app.to_string()); }
+                    gcc_launch::show_gcc();
+                }
+                incomplete.extend(provider::take_incomplete());
+            }
         }
+        // Last look at all of them together: an app may have placed itself again after its own start.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        let off = show_apps_on_main_screen();
+        if off > 0 { log::warn(&format!("{off} app window(s) are still not on the main screen")); }
+        else if !quiet { println!("  {} All apps are on the main screen.", report::green("✔")); }
+        // An app that did not open is a failed run, unless a pending restart explains it.
+        if !apps_failed.is_empty() && !reboot { failures += 1; }
     } else if dry && !quiet {
         if args.no_launch {
             println!("  {} Planned end-of-run: NVIDIA App and GIGABYTE Control Center launch is off (--no-launch).", report::dim("–"));
         } else {
             println!("  {} Planned end-of-run: open NVIDIA App and GIGABYTE Control Center de-elevated, verify services Running and a real window (retry + repair on failure); not done in a dry-run.", report::dim("–"));
         }
-    } else if !dry && !args.no_launch && reboot && !quiet {
-        println!("  {} Apps not opened: a restart is pending. Restart, then run DriverForge again or open NVIDIA App and GIGABYTE Control Center.", report::yellow("●"));
     }
 
 
+    let asked: Vec<String> = rows.iter().filter(|r| r.outcome == "InstalledRebootNeeded").map(|r| format!("{} {}", report::clean_component(&r.component), r.latest)).collect();
+    let owed = if dry { Vec::new() } else { reboot_marker::owed(&asked) };
+    reboot |= !owed.is_empty();
+    let code = exit_code_for(failures, reboot, updates_available);
     // Phase 6 final report: per-class coverage, staged updates, post-reboot
     // steps, Windows Update use, and the explicit reboot verdict. Built once
     // here so console and --json output agree.
@@ -944,8 +1053,7 @@ fn run() -> i32 {
     let bios_versions = bios_update.as_ref().map(|(a, b, _)| (a.clone(), b.clone()));
     let installed_reboot: Vec<String> = rows.iter().filter(|r| r.outcome == "InstalledRebootNeeded").map(|r| report::clean_component(&r.component)).collect();
     let installed_no_reboot: Vec<String> = rows.iter().filter(|r| r.outcome == "Installed").map(|r| report::clean_component(&r.component)).collect();
-    let reboot_reasons: Vec<String> = reboot_pending_reasons().iter().map(|s| s.to_string()).collect();
-    let apps_deferred = !dry && !args.no_launch && reboot;
+    let reboot_reasons: Vec<String> = reboot_pending_reasons().iter().map(|s| s.to_string()).chain(owed.iter().map(|o| format!("{o} was installed and takes full effect after a restart"))).collect();
     let budget_note = incomplete.iter().find(|s| s.contains("Catalog check stopped")).cloned();
     let steps = finalreport::post_reboot_steps(&finalreport::PostRebootInput {
         staged: &staged,
@@ -954,7 +1062,7 @@ fn run() -> i32 {
         still_pending: verify_left,
         bios_update: bios_update.clone(),
         wu_used: wu.used,
-        apps_deferred,
+        apps_failed: &apps_failed,
     });
     let final_rep = finalreport::FinalReport {
         coverage: finalreport::coverage(&devices, &pending, &failed_providers, &failed_catalog_keys, wu_ok),
@@ -1030,9 +1138,7 @@ fn run() -> i32 {
         println!("  {}", report::summary_line(&rows, reboot));
     }
     // Installers can leave a dangling MSI source behind: heal it again before the run ends.
-    for l in msi_guard::preflight(!dry) {
-        if l.contains("BROKEN") || l.contains("failed") { log::warn(&l) } else { log::info(&l) }
-    }
+    log_msi_guard(&msi_guard::preflight(!dry));
     let gone = amd_guard::missing_after(&amd_before, &amd_guard::snapshot());
     {
         if gone.is_empty() {
@@ -1234,6 +1340,21 @@ mod robustness_tests {
         assert!(is_wu_timeout("windows-update", "the service cannot be started"));
         assert!(!is_wu_timeout("nvidia", "timed out"));
         assert!(!is_wu_timeout("windows-update", "access denied"));
+    }
+
+    #[test]
+    fn incomplete_warning_notes_do_not_fail_the_run() {
+        assert!(!incomplete_is_failure("GIGABYTE site answered 403"));
+        assert!(!incomplete_is_failure("Windows Update search did not complete (timeout)"));
+        assert!(!incomplete_is_failure("Windows Update driver delivery is blocked by policy (ExcludeWUDriversInQualityUpdate=1 and/or SearchOrderConfig=0): x"));
+        assert!(incomplete_is_failure("update X could not be staged (hash mismatch); it is not ready to install"));
+        assert!(incomplete_is_failure("NVIDIA lookup failed"));
+    }
+
+    #[test]
+    fn repaired_msi_registration_is_not_a_warning() {
+        let l: Vec<String> = ["MSI guard: BROKEN AMD Install Manager (x): source missing", "MSI guard: FIXED AMD Install Manager: source set", "MSI guard: BROKEN AMD Other (y): z"].map(String::from).to_vec();
+        assert_eq!(msi_guard_levels(&l).iter().map(|x| x.1).collect::<Vec<_>>(), vec![false, false, true]);
     }
 
     #[test]

@@ -18,6 +18,8 @@
 #   - After the final OK the script NEVER kills @BIOS (killing mid-flash bricks).
 #   - -DryRun does every step except the final OK, then presses Cancel.
 
+# Compiler variables of a removed Visual Studio make Add-Type fail ("Invalid search path ... LIB"); not needed here.
+foreach ($n in 'LIB', 'INCLUDE', 'LIBPATH') { Remove-Item -LiteralPath ('Env:' + $n) -ErrorAction SilentlyContinue }
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
 if (-not ('AtbNative' -as [type])) {
     Add-Type -TypeDefinition @"
@@ -35,12 +37,41 @@ public class AtbNative {
     public static void DpiInit() {
         try { if (!SetProcessDpiAwarenessContext(new IntPtr(-4))) SetProcessDPIAware(); } catch { try { SetProcessDPIAware(); } catch { } }
     }
-    public static void Click(int x, int y) {
-        SetCursorPos(x, y);
-        System.Threading.Thread.Sleep(200);
-        mouse_event(2, 0, 0, 0, UIntPtr.Zero);
-        System.Threading.Thread.Sleep(90);
-        mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+    [StructLayout(LayoutKind.Sequential)] public struct PT { public int X, Y; }
+    [DllImport("user32.dll")] public static extern bool GetCursorPos(out PT p);
+    [DllImport("user32.dll")] public static extern bool BlockInput(bool b);
+    [StructLayout(LayoutKind.Sequential)] public struct RC { public int L, T, R, B; }
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RC r);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int t, uint f);
+    // Centres a window on the main screen (its top left corner is always 0,0) when any part of it is elsewhere.
+    public static void ToMain(IntPtr h, int sw, int sh) {
+        for (int i = 0; i < 2; i++) {
+            RC r; if (!GetWindowRect(h, out r)) return;
+            if (r.L >= 0 && r.T >= 0 && r.R <= sw && r.B <= sh) return;
+            SetWindowPos(h, IntPtr.Zero, Math.Max(0, (sw - (r.R - r.L)) / 2), Math.Max(0, (sh - (r.B - r.T)) / 2), 0, 0, 0x0015);
+            System.Threading.Thread.Sleep(250);
+        }
+    }
+    // Moves and clicks while real mouse and keyboard input is held back for a moment, so nothing can push the
+    // pointer away in between. Returns false (no click made) when the pointer is not on the target.
+    public static bool Click(int x, int y) {
+        BlockInput(true);
+        try {
+            PT p = new PT();
+            for (int t = 0; t < 5; t++) {
+                SetCursorPos(x, y);
+                System.Threading.Thread.Sleep(120);
+                GetCursorPos(out p);
+                if (Math.Abs(p.X - x) <= 2 && Math.Abs(p.Y - y) <= 2) break;
+            }
+            if (Math.Abs(p.X - x) > 2 || Math.Abs(p.Y - y) > 2) return false;
+            mouse_event(1, 1, 0, 0, UIntPtr.Zero);   // a real move, so the button sees the pointer enter
+            System.Threading.Thread.Sleep(120);
+            mouse_event(2, 0, 0, 0, UIntPtr.Zero);
+            System.Threading.Thread.Sleep(90);
+            mouse_event(4, 0, 0, 0, UIntPtr.Zero);
+            return true;
+        } finally { BlockInput(false); }
     }
     public static void Front(IntPtr h) {
         ShowWindow(h, 9);
@@ -115,7 +146,11 @@ function Invoke-AtbClick {
         if ($r.IsEmpty -or $r.Width -lt 5 -or $r.Height -lt 5) { Start-Sleep -Milliseconds 500; continue }
         $top = Get-AtbTopOf $El
         $h = $top.Current.NativeWindowHandle
-        if ($h -ne 0) { [AtbNative]::Front([IntPtr]$h) }
+        if ($h -ne 0) {
+            $pb = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+            [AtbNative]::ToMain([IntPtr]$h, $pb.Width, $pb.Height)
+            [AtbNative]::Front([IntPtr]$h)
+        }
         Start-Sleep -Milliseconds 400
         $r = $El.Current.BoundingRectangle
         $x = [int]($r.X + $r.Width / 2); $y = [int]($r.Y + $r.Height / 2)
@@ -125,9 +160,8 @@ function Invoke-AtbClick {
         try { $hit = [Windows.Automation.AutomationElement]::FromPoint((New-Object Windows.Point($x, $y))) } catch { }
         $diag = ('x=' + $x + ' y=' + $y + ' rect=' + $r + ' hit=' + $(if ($hit) { $hit.Current.ProcessId.ToString() + ':' + $hit.Current.Name } else { 'none' }))
         if ($hit -and $hit.Current.ProcessId -eq $script:AtbPid) {
-            [AtbNative]::Click($x, $y)
-            $ok = $true
-            break
+            if ([AtbNative]::Click($x, $y)) { $ok = $true; break }
+            $diag += ' pointer moved away'
         }
         Start-Sleep -Milliseconds 500
     }
@@ -158,6 +192,7 @@ function Invoke-AtBiosFlash {
 
     # keep the PC awake and the display on while the UI is driven
     [void][AtbNative]::SetThreadExecutionState([uint32]2147483651)
+    try { (New-Object -ComObject Shell.Application).MinimizeAll() } catch { }
     Stop-AtbSafe
     Start-Sleep -Seconds 1
     $script:AtbProc = Start-Process -FilePath $exe -PassThru
@@ -171,7 +206,14 @@ function Invoke-AtBiosFlash {
 
         # 1. @BIOS must identify THIS board and the live BIOS version.
         $verEl = Wait-Atb -TimeoutSec 30 -What 'board/version text' -Test { Find-AtbAnyById '_txtBiosVersion' }
-        $verText = $verEl.Current.Name
+        # @BIOS first shows a placeholder ("Message") while it reads the board: wait for the real text, up to 90 s.
+        $verText = ''
+        $verEnd = (Get-Date).AddSeconds(90)
+        do {
+            try { $verText = (Find-AtbAnyById '_txtBiosVersion').Current.Name } catch { }
+            if ($verText -match [regex]::Escape($ExpectedBoard) -and $verText -match ('\b' + [regex]::Escape($CurrentVersion) + '\b')) { break }
+            Start-Sleep -Milliseconds 500
+        } while ((Get-Date) -lt $verEnd)
         Write-Atb ('@BIOS reports: ' + $verText)
         if ($verText -notmatch [regex]::Escape($ExpectedBoard) -or $verText -notmatch ('\b' + [regex]::Escape($CurrentVersion) + '\b')) {
             Stop-AtbSafe
@@ -180,7 +222,15 @@ function Invoke-AtBiosFlash {
 
         # 2. Update from File -> picker
         Invoke-AtbClick (Find-AtbById $main 'updateFromFileToggleButton') 'Update from File'
-        $picker = Wait-Atb -TimeoutSec 40 -What 'file picker' -Test { Get-AtbTopByName 'filePicker' }
+        $picker = $null
+        for ($c = 1; $c -le 4 -and -not $picker; $c++) {
+            try { $picker = Wait-Atb -TimeoutSec 10 -What 'file picker' -Test { Get-AtbTopByName 'filePicker' } }
+            catch {
+                if ($c -eq 4 -or $_.Exception.Message -notlike 'timeout*') { throw }
+                Write-Atb 'the button did not react, clicking it again'
+                Invoke-AtbClick (Find-AtbById $main 'updateFromFileToggleButton') 'Update from File'
+            }
+        }
         Start-Sleep -Seconds 2
         $leaf = Split-Path $FilePath -Leaf
         $rowCond = New-Object Windows.Automation.PropertyCondition([Windows.Automation.AutomationElement]::ClassNameProperty, 'ListViewItem')
@@ -234,7 +284,12 @@ function Invoke-AtBiosFlash {
         }
         Write-Atb 'FLASH STARTS NOW (pressing OK on the WARNING page). Do not touch the PC.'
         $flashStarted = $true
-        Invoke-AtbClick $okBtn 'WARNING OK (start flash)'
+        try { Invoke-AtbClick $okBtn 'WARNING OK (start flash)' }
+        catch {
+            # "refused to click" is thrown only when no click was made, so the flash did not start.
+            if ($_.Exception.Message -like 'refused to click*') { $flashStarted = $false }
+            throw
+        }
 
         # 6. Watch: answer only affirmative prompts, never kill, wait for reboot.
         $seen = @{}

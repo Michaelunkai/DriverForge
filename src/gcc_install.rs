@@ -10,7 +10,7 @@ use crate::types::Outcome;
 const GIGABYTE_SIGNER: &str = "GIGABYTE TECHNOLOGY Co., Ltd.";
 /// Exact Authenticode signer names GIGABYTE uses (current installers are signed "GIGA-BYTE TECHNOLOGY CO., LTD.").
 /// Exact match only: no prefix/substring matching, so lookalike signers are refused.
-pub const GIGABYTE_SIGNERS: &[&str] = &[GIGABYTE_SIGNER, "GIGA-BYTE TECHNOLOGY CO., LTD.", "GIGA-BYTE TECHNOLOGY CO.,LTD."];
+pub const GIGABYTE_SIGNERS: &[&str] = &[GIGABYTE_SIGNER, "GIGA-BYTE TECHNOLOGY CO., LTD.", "GIGA-BYTE TECHNOLOGY CO.,LTD.", "GIGA-BYTE Technology Co., Ltd."];
 /// Generous: the GCC package is ~860 MB and Inno may stop services and copy many drivers.
 const INSTALL_TIMEOUT_SECS: u64 = 30 * 60;
 /// Inno Setup silent switches (verified research: qa/gcc/RESEARCH-S2.md, Inno Setup 5.5.6 build).
@@ -48,7 +48,7 @@ pub fn install_gcc(setup: &Path, expected_version: &str, dry_run: bool) -> Outco
             Some(&log),
             expected_version,
             INSTALL_TIMEOUT_SECS,
-            &|| crate::gcc_detect::detect().map(|g| g.version),
+            &|| crate::gcc::working_version(),
             &reboot_pending,
         )
     });
@@ -62,19 +62,33 @@ pub fn install_gcc(setup: &Path, expected_version: &str, dry_run: bool) -> Outco
     outcome
 }
 
+/// Silent install (NSIS `/S`) of one Control Center module; success = its registered version is the expected one.
+pub fn install_module(setup: &Path, ap: &str, expected: &str) -> Outcome {
+    if let Err(e) = check_signer(setup, &verify_gigabyte_signer) {
+        return Outcome::Failed(format!("GIGABYTE module refused: {e}"));
+    }
+    let args = vec!["/S".to_string()];
+    // A restart that was already pending before is not caused by the module.
+    let before = reboot_pending();
+    with_heartbeat(&format!("Installing {ap}"), || {
+        install_inner(setup, &args, None, expected, 10 * 60, &|| crate::gcc_drivers::module_version(ap), &|| !before && reboot_pending())
+    })
+}
+
 /// `C:\Program Files\GIGABYTE` may be a junction (disk offload) whose target folder was removed:
-/// then the installer exits 0, writes the registry, and installs no file. Recreate the target.
+/// then the installer exits 0, writes the registry, and installs no file. The offload folder has vanished more than
+/// once, so the dead link is replaced by a real folder (only the link is removed; it points at nothing).
 fn repair_dangling_install_root() {
     let pf = std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".into());
     let root = Path::new(&pf).join("GIGABYTE");
     if let Some(target) = dangling_link_target(&root) {
-        match std::fs::create_dir_all(&target) {
+        match std::fs::remove_dir(&root).and_then(|()| std::fs::create_dir_all(&root)) {
             Ok(()) => crate::log::progress(&format!(
-                "GCC install folder {} pointed to missing {}: recreated it",
+                "GCC install folder {} pointed to missing {}: replaced the dead link by a real folder",
                 root.display(),
                 target.display()
             )),
-            Err(e) => crate::log::progress(&format!("GCC install folder junction target {} could not be created: {e}", target.display())),
+            Err(e) => crate::log::progress(&format!("GCC install folder {} is a dead link and could not be replaced: {e}", root.display())),
         }
     }
 }

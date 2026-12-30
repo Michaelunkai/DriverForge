@@ -61,6 +61,11 @@ fn registry_rows() -> Vec<(String, String)> {
     out
 }
 
+/// AMD Ryzen Master.exe on this PC.
+pub fn exe_path() -> Option<std::path::PathBuf> {
+    EXE_CANDIDATES.iter().map(std::path::PathBuf::from).find(|p| p.is_file())
+}
+
 fn exe_file_version() -> Option<String> {
     let p = EXE_CANDIDATES.iter().find(|p| std::path::Path::new(p).exists())?;
     let cmd = format!("(Get-Item -LiteralPath '{}').VersionInfo.FileVersion", p);

@@ -64,6 +64,10 @@ fn allowed_host(lower: &str) -> Result<(), String> {
         None => auth,
     };
     let host = host.trim_end_matches('.');
+    // Read-only version listing of Microsoft's own winget manifests; nothing else on this host is reachable.
+    if host == "api.github.com" && rest[auth.len()..].starts_with("/repos/microsoft/winget-pkgs/contents/") && !rest.contains("..") {
+        return Ok(());
+    }
     if ALLOWED_HOSTS.contains(&host) || ALLOWED_SUFFIXES.iter().any(|s| host.ends_with(s)) {
         Ok(())
     } else {
@@ -613,6 +617,9 @@ mod tests {
 
     #[test]
     fn host_allowlist() {
+        assert!(scheme_ok("https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/m/x").is_ok());
+        assert!(scheme_ok("https://api.github.com/repos/evil/x/contents/a").is_err());
+        assert!(scheme_ok("https://api.github.com/repos/microsoft/winget-pkgs/contents/../../../evil").is_err());
         for ok in [
             "https://drivers.amd.com/drivers/x.exe",
             "https://us.download.nvidia.com/nvapp/a.exe",

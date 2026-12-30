@@ -70,16 +70,20 @@ function Get-BiosVersionParts {
 
 function Compare-BiosVersion {
     # Mirrored from Update-BIOS.ps1 - keep the two in sync.
+    # $A/$a are the same variable in PowerShell: the parts need their own names.
     param([string]$A, [string]$B)
-    $a = Get-BiosVersionParts $A
-    $b = Get-BiosVersionParts $B
-    if (-not $a -or -not $b) { return $null }
-    if ($a.Prefix -gt $b.Prefix) { return 1 }
-    if ($a.Prefix -lt $b.Prefix) { return -1 }
-    if ($a.Number -gt $b.Number) { return 1 }
-    if ($a.Number -lt $b.Number) { return -1 }
-    if ($a.Suffix -gt $b.Suffix) { return 1 }
-    if ($a.Suffix -lt $b.Suffix) { return -1 }
+    $pa = Get-BiosVersionParts $A
+    $pb = Get-BiosVersionParts $B
+    if (-not $pa -or -not $pb) { return $null }
+    if ($pa.Prefix -gt $pb.Prefix) { return 1 }
+    if ($pa.Prefix -lt $pb.Prefix) { return -1 }
+    if ($pa.Number -gt $pb.Number) { return 1 }
+    if ($pa.Number -lt $pb.Number) { return -1 }
+    # No suffix = final release, newer than every lettered beta (FB2a..FB2e, then FB2).
+    $sa = if ($pa.Suffix) { [int][char]$pa.Suffix } else { 999 }
+    $sb = if ($pb.Suffix) { [int][char]$pb.Suffix } else { 999 }
+    if ($sa -gt $sb) { return 1 }
+    if ($sa -lt $sb) { return -1 }
     return 0
 }
 

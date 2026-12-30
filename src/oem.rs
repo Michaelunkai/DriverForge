@@ -39,10 +39,18 @@ pub const VENDORS: &[Vendor] = &[
     Vendor { name: "8BitDo gamepad", area: "gamepad", hwids: &["VID_2DC8&PID_"], feed: Some("https://support.8bitdo.com/firmware-updater.html"), version_re: V },
 ];
 
+/// The device class must fit the vendor row: Intel ids overlap (a Thunderbolt USB controller, DEV_15F0, sits in the
+/// Intel LAN id range). Unknown class = let the id decide.
+fn class_fits(area: &str, class: &str) -> bool {
+    let want = match area { "lan" | "wifi" => "net", "bluetooth" => "bluetooth", "graphics" => "display", _ => return true };
+    class.is_empty() || class.eq_ignore_ascii_case(want)
+}
+
 /// Devices of vendor `v` (matched by hardware/compatible id fragment). Pure: the unit-tested detector.
 pub fn devices_of<'a>(v: &Vendor, devices: &'a [Device]) -> Vec<&'a Device> {
     devices
         .iter()
+        .filter(|d| class_fits(v.area, &d.class))
         .filter(|d| {
             d.hardware_ids.iter().chain(d.compat_ids.iter()).any(|h| {
                 let u = h.to_uppercase();
@@ -141,6 +149,15 @@ mod tests {
         assert_eq!((n("Logitech"), n("Realtek LAN"), n("PlayStation gamepad"), n("8BitDo gamepad"), n("Razer")), (1, 1, 1, 1, 0));
         assert_eq!(vendor_lines(&ds).len(), VENDORS.len());
         assert!(vendor_lines(&ds)[0].contains("OEM vendor checked: Intel Wi-Fi"));
+    }
+
+    #[test]
+    fn thunderbolt_controller_is_not_an_intel_lan_card() {
+        let mut d = dev(r"PCI\VEN_8086&DEV_15F0&SUBSYS_1"); d.class = "USB".into();
+        let lan = VENDORS.iter().find(|v| v.name == "Intel LAN").unwrap();
+        assert!(devices_of(lan, &[d.clone()]).is_empty());
+        d.class = "Net".into();
+        assert_eq!(devices_of(lan, &[d]).len(), 1);
     }
 
     #[test]
