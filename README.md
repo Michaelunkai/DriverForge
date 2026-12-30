@@ -70,7 +70,7 @@ errors (exit `64`).
   - A timeout fails with a "timed out" message.
   - After the run the registry version must equal the expected version.
 - Every Control Center module that belongs to this PC is installed or updated from GIGABYTE's update server.
-- Update Center: on every run the live list for this PC is read from GIGABYTE's own library, and everything it offers is installed silently (`-s`, GIGABYTE signature required). Never installed: Norton. The BIOS is left to `updatebios`.
+- Update Center: on every run the live motherboard list for this PC is read from GIGABYTE's own library, and everything it offers is installed silently (`-s`, GIGABYTE signature required). Never installed: Norton. The BIOS is left to `updatebios`, and device firmware is only reported. The graphics card driver comes from NVIDIA directly; firmware for GIGABYTE monitors and SSDs is not covered.
 - At the end, GCC is started de-elevated and its window is checked (one relaunch on failure), unless `--no-launch`, a dry run, a scan, or a pending restart. The exe must carry a GIGABYTE Authenticode signature. **Not verified on a real PC:** the launch has not been run live (GAPS.md 12c). Code review passed.
 
 ## Run flow

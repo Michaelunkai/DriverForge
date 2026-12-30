@@ -1,6 +1,6 @@
 //! Control Center's "Update Center": the drivers and tools GIGABYTE offers for this exact PC, read live from
 //! GIGABYTE's own library and installed silently. Everything it offers is installed, except Norton (never) and the
-//! BIOS (only through `updatebios`, which checks it against the official page first).
+//! BIOS (only through `updatebios`, which checks it against the official page first) and device firmware (reported only).
 use crate::installer;
 use crate::types::{Candidate, InstallKind, Outcome};
 use serde::Deserialize;
@@ -36,6 +36,10 @@ pub fn skip_reason(i: &Item) -> Option<&'static str> {
     }
     if t.contains("/bios/") || i.name.to_ascii_lowercase().contains("bios") {
         return Some("BIOS updates run only through updatebios");
+    }
+    // GIGABYTE names them "Firmware Update 5701_1", "Dongle FW Update 5702", ".../IteMonitorFw900/...".
+    if t.contains("firmware") || t.contains("fw update") || t.contains("fwupdate") || t.contains("monitorfw") || t.contains("/fw") {
+        return Some("firmware: a failed flash can break the device, so install it yourself in Control Center");
     }
     if !i.link.starts_with(BASE) || i.link.contains("..") {
         return Some("not on GIGABYTE's download server");
@@ -205,6 +209,9 @@ mod tests {
         assert!(skip_reason(&i("MB BIOS", "https://mb.download.gigabyte.com/FileList/BIOS/x.zip", "1.0")).is_some());
         assert!(skip_reason(&i("Tool", "https://evil.example/x.exe", "N/A")).is_some());
         assert!(skip_reason(&i("Tool", &format!("{BASE}../x.exe"), "N/A")).is_some());
+        for (n, l) in [("Firmware Update 5701_1", "a.exe"), ("Dongle FW Update 5702", "b.exe"), ("ITE Monitor", "Utility/Gigabyte/IteMonitorFw900/c.exe")] {
+            assert!(skip_reason(&i(n, &format!("{BASE}{l}"), "N/A")).is_some_and(|r| r.starts_with("firmware")), "{n}");
+        }
         assert_eq!(skip_reason(&i("Tool", &format!("{BASE}x.exe"), "2.1")), Some("already installed"));
         assert_eq!(skip_reason(&i("Tool", &format!("{BASE}x.exe"), "N/A")), None);
     }
