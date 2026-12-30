@@ -1039,6 +1039,14 @@ fn run() -> i32 {
         let off = show_apps_on_main_screen();
         if off > 0 { log::warn(&format!("{off} app window(s) are still not on the main screen")); }
         else if !quiet { println!("  {} All apps are on the main screen.", report::green("✔")); }
+        if !apps_failed.iter().any(|a| a == "AMD Ryzen Master") && amd_app::ryzen_master_open() {
+            report::step("AMD Ryzen Master: checking that it stays open");
+            let second = || std::thread::sleep(std::time::Duration::from_secs(1));
+            match amd_app::keep_open(40, &amd_app::ryzen_master_open, &|| amd_app::launch_ryzen_master().map(|()| { amd_app::show_ryzen_master(); }), &second) {
+                Ok(n) => { log::info(&format!("AMD Ryzen Master stayed open ({n} restart(s) needed)")); if !quiet { println!("  {} AMD Ryzen Master stays open.", report::green("✔")); } }
+                Err(e) => { log::warn(&format!("AMD Ryzen Master: {e}")); apps_failed.push("AMD Ryzen Master".into()); }
+            }
+        }
         // An app that did not open is a failed run, unless a pending restart explains it.
         if !apps_failed.is_empty() && !reboot { failures += 1; }
     } else if dry && !quiet {

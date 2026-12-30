@@ -158,13 +158,25 @@ pub fn find_gcc_exe() -> Option<PathBuf> {
 
 /// Start an app that runs as administrator anyway (AMD Ryzen Master) directly from this elevated process. It then
 /// inherits `quiet_crashes`: if it ever crashes, Windows ends it without leaving an empty error box on screen.
+/// The app gets none of this program's handles: with the output pipe inherited, a terminal that reads DriverForge
+/// through a pipe would wait until the app is closed.
 fn start_elevated(exe: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-    use std::process::Stdio;
+    use windows::core::{HSTRING, PCWSTR};
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{CreateProcessW, CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS, PROCESS_INFORMATION, STARTUPINFOW};
     let dir = exe.parent().ok_or_else(|| format!("no folder for {}", exe.display()))?;
-    let spawn = |flags: u32| std::process::Command::new(exe).current_dir(dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(flags).spawn();
-    // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, plus CREATE_BREAKAWAY_FROM_JOB so closing the terminal never closes the app.
-    spawn(0x0100_0208).or_else(|_| spawn(0x208)).map(|_| ()).map_err(|e| format!("could not start {}: {e}", exe.display()))
+    let (file, folder) = (HSTRING::from(exe.as_os_str()), HSTRING::from(dir.as_os_str()));
+    let base = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    let start = |flags| unsafe {
+        let si = STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+        let mut pi = PROCESS_INFORMATION::default();
+        CreateProcessW(PCWSTR(file.as_ptr()), None, None, None, false, flags, None, PCWSTR(folder.as_ptr()), &si, &mut pi)?;
+        let _ = CloseHandle(pi.hThread);
+        let _ = CloseHandle(pi.hProcess);
+        windows::core::Result::Ok(())
+    };
+    // Outside the terminal's job, so closing the terminal never closes the app; not every job allows that.
+    start(base | CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(base)).map_err(|e| format!("could not start {}: {e}", exe.display()))
 }
 
 /// Crashes of this program and of everything it starts end quietly instead of leaving an error box on screen.
@@ -442,6 +454,16 @@ pub fn show_on_main_screen(exe: &Path, hint: &str) -> usize {
             // Untitled helpers and overlays keep their place.
             if !IsWindowVisible(h).as_bool() || title.is_empty() || title.to_ascii_lowercase().contains("overlay") { continue; }
             if !(matches_hint(&title, hint) || pid_runs_under(pid, dir)) { continue; }
+            let elsewhere = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != main;
+            // Already shown on the main screen by an earlier call and still there: left alone.
+            if !elsewhere && !IsIconic(h).as_bool() && !first_time(h.0 as isize) { continue; }
+            // A window that is still loading is never moved or raised: AMD Ryzen Master freezes for seconds while its
+            // kernel driver loads.
+            if !wait_responsive(h, Duration::from_secs(20)) {
+                crate::log::info(&format!("window '{title}' is not responding, left where it is"));
+                if elsewhere { off += 1; }
+                continue;
+            }
             if IsIconic(h).as_bool() { let _ = ShowWindow(h, SW_RESTORE); }
             if MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) != main {
                 let was_max = IsZoomed(h).as_bool();
@@ -466,6 +488,28 @@ pub fn show_on_main_screen(exe: &Path, hint: &str) -> usize {
         if !old.is_invalid() { let _ = SetThreadDpiAwarenessContext(old); }
     }
     off
+}
+
+/// True the first time this window is seen.
+fn first_time(h: isize) -> bool {
+    static SEEN: std::sync::Mutex<Vec<isize>> = std::sync::Mutex::new(Vec::new());
+    let mut v = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if v.contains(&h) { false } else { v.push(h); true }
+}
+
+/// Wait until the window has answered twice in a row, half a second apart. False when it never does within `limit`.
+fn wait_responsive(h: windows::Win32::Foundation::HWND, limit: Duration) -> bool {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{IsHungAppWindow, SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_NULL};
+    let end = std::time::Instant::now() + limit;
+    let mut good = 0;
+    loop {
+        let ok = unsafe { !IsHungAppWindow(h).as_bool() && SendMessageTimeoutW(h, WM_NULL, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 500, None).0 != 0 };
+        good = if ok { good + 1 } else { 0 };
+        if good >= 2 { return true; }
+        if std::time::Instant::now() >= end { return false; }
+        std::thread::sleep(Duration::from_millis(500));
+    }
 }
 
 /// `show_on_main_screen` for GIGABYTE Control Center.

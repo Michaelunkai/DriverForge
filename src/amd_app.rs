@@ -123,6 +123,27 @@ pub fn launch() -> Result<(), String> {
 pub fn show_amd_software() -> usize { find_exe().map_or(0, |e| crate::gcc_launch::show_on_main_screen(&e, WINDOW_HINT)) }
 pub fn show_ryzen_master() -> usize { crate::ryzen_master::exe_path().map_or(0, |e| crate::gcc_launch::show_on_main_screen(&e, "")) }
 
+/// Is Ryzen Master's window open right now?
+pub fn ryzen_master_open() -> bool {
+    crate::ryzen_master::exe_path().is_some_and(|e| crate::gcc_launch::is_open(&e, ""))
+}
+
+/// Ryzen Master sometimes crashes (0xC0000005) half a minute after it opened. Watch it until it has been open for
+/// `need`; if it is gone, open it again, up to 3 times. Injected for tests: `open_now`, `reopen`, `tick`.
+pub fn keep_open(need: u32, open_now: &dyn Fn() -> bool, reopen: &dyn Fn() -> Result<(), String>, tick: &dyn Fn()) -> Result<u32, String> {
+    let (mut held, mut restarts) = (0, 0);
+    while held < need {
+        tick();
+        if open_now() { held += 1; continue; }
+        if restarts == 3 { return Err("it closed by itself again after 3 restarts".into()); }
+        restarts += 1;
+        crate::log::info(&format!("AMD Ryzen Master closed by itself after {held} s: opening it again ({restarts} of 3)"));
+        reopen()?;
+        held = 0;
+    }
+    Ok(restarts)
+}
+
 /// Open AMD Ryzen Master (its own window; it asks Windows for elevation itself).
 pub fn launch_ryzen_master() -> Result<(), String> {
     let exe = crate::ryzen_master::exe_path().ok_or("AMD Ryzen Master not installed")?;
@@ -137,6 +158,17 @@ pub fn launch_ryzen_master() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crashed_app_is_opened_again_and_gives_up_after_three() {
+        use std::cell::Cell;
+        let t = Cell::new(0u32);
+        // Gone at second 5, fine afterwards.
+        let r = keep_open(10, &|| t.get() != 5, &|| Ok(()), &|| t.set(t.get() + 1));
+        assert_eq!((r, t.get()), (Ok(1), 15));
+        assert!(keep_open(10, &|| false, &|| Ok(()), &|| {}).is_err());
+        assert!(keep_open(10, &|| false, &|| Err("no".into()), &|| {}).is_err());
+    }
     #[test]
     fn run_ccc2_missing_exe_errors() {
         assert!(run_ccc2(std::path::Path::new("Z:/nope/ccc2_install.exe"), std::time::Duration::from_secs(1)).is_err());
